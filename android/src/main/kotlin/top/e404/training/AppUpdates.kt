@@ -9,11 +9,24 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.withResumed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,16 +40,16 @@ import java.net.URL
 import java.security.MessageDigest
 
 @Serializable
-private data class AppRelease(val version: String, val versionCode: Int, val apk: String, val bytes: Long, val sha256: String, val notes: String)
-private data class DownloadProgress(val received: Long, val total: Long, val ready: Boolean)
+internal data class AppRelease(val version: String, val versionCode: Int, val apk: String, val bytes: Long, val sha256: String, val notes: String)
+
+private data class DownloadProgress(val fraction: Float?, val ready: Boolean)
 
 /** 更新只使用公开 Release；不访问训练资料，也不携带后端 token。系统下载独立于设置页面生命周期。 */
 private class AppUpdater(private val context: Context) {
     private val preferences = context.getSharedPreferences("application-update", Context.MODE_PRIVATE)
     private val downloads = context.getSystemService(DownloadManager::class.java)
     private val repository = "https://github.com/4o4E/personal-training"
-    val downloadId: Long get() = preferences.getLong("download", -1)
-    fun savedRelease(): AppRelease? = preferences.getString("release", null)?.let { wireJson.decodeFromString<AppRelease>(it) }?.takeIf { it.versionCode > BuildConfig.VERSION_CODE }
+    private val downloadId: Long get() = preferences.getLong("download", -1)
 
     private fun get(url: String): String {
         val connection = URL(url).openConnection() as HttpURLConnection
@@ -57,25 +70,34 @@ private class AppUpdater(private val context: Context) {
 
     private fun file(release: AppRelease) = File(context.getExternalFilesDir("updates"), "update-${release.versionCode}.apk")
 
-    fun download(release: AppRelease) {
-        if (downloadId != -1L) downloads.remove(downloadId)
+    fun startOrReuseDownload(release: AppRelease) {
+        val saved = preferences.getString("release", null)?.let { wireJson.decodeFromString<AppRelease>(it) }
+        if (saved?.versionCode == release.versionCode && saved.sha256 == release.sha256 && progress() != null) return
+        discardDownload()
         val destination = file(release)
         check(destination.parentFile!!.isDirectory || destination.parentFile!!.mkdirs()) { "无法创建更新目录" }
         if (destination.exists()) check(destination.delete()) { "无法清理旧安装包" }
         val request = DownloadManager.Request(Uri.parse("$repository/releases/download/v${release.version}/${release.apk}"))
             .setTitle("个人训练 ${release.version}")
             .setMimeType("application/vnd.android.package-archive")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
             .setDestinationUri(Uri.fromFile(destination))
         val id = downloads.enqueue(request)
         check(preferences.edit().putLong("download", id).putString("release", wireJson.encodeToString(release)).commit()) { "无法保存更新任务" }
     }
 
-    fun progress(): DownloadProgress = downloads.query(DownloadManager.Query().setFilterById(downloadId)).use { cursor ->
-        check(cursor.moveToFirst()) { "下载任务已不存在，请重新下载" }
+    fun discardDownload() {
+        if (downloadId != -1L) downloads.remove(downloadId)
+        preferences.edit().remove("download").remove("release").apply()
+    }
+
+    fun progress(): DownloadProgress? = downloads.query(DownloadManager.Query().setFilterById(downloadId)).use { cursor ->
+        if (!cursor.moveToFirst()) return null
         val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-        check(status != DownloadManager.STATUS_FAILED) { "下载失败，系统代码 ${cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))}，请重新下载" }
-        DownloadProgress(cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)), cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)), status == DownloadManager.STATUS_SUCCESSFUL)
+        if (status == DownloadManager.STATUS_FAILED) return null
+        val received = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+        val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+        return DownloadProgress(if (total > 0) (received.toFloat() / total).coerceIn(0f, 1f) else null, status == DownloadManager.STATUS_SUCCESSFUL)
     }
 
     @Suppress("DEPRECATION")
@@ -99,100 +121,177 @@ private class AppUpdater(private val context: Context) {
         return apk
     }
 
-    fun install(apk: File) {
+    @Suppress("DEPRECATION")
+    fun installerIntent(apk: File): Intent {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", apk)
-        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+        return Intent(Intent.ACTION_INSTALL_PACKAGE, uri)
+            .putExtra(Intent.EXTRA_RETURN_RESULT, true)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+}
+
+internal class AppUpdateViewModel : ViewModel() {
+    sealed interface Prompt {
+        val release: AppRelease
+        data class Offer(override val release: AppRelease, val error: String? = null) : Prompt
+        data class Downloading(override val release: AppRelease, val fraction: Float? = null, val verifying: Boolean = false) : Prompt
+        data class Handoff(override val release: AppRelease, val apk: File, val step: Step = Step.Ready) : Prompt
+    }
+
+    enum class Step { Ready, Permission, Installer }
+
+    var prompt by mutableStateOf<Prompt?>(null)
+        private set
+    var checking by mutableStateOf(false)
+        private set
+    var status by mutableStateOf("打开应用时自动检查")
+        private set
+    private var foreground = false
+    private var installJob: Job? = null
+
+    fun onForeground(context: Context) {
+        if (foreground) return
+        foreground = true
+        check(context)
+    }
+
+    fun onBackground() {
+        foreground = false
+    }
+
+    fun check(context: Context) {
+        if (checking || (prompt != null && prompt !is Prompt.Offer)) return
+        prompt = null
+        checking = true
+        viewModelScope.launch {
+            try {
+                val latest = withContext(Dispatchers.IO) { AppUpdater(context).checkRelease() }
+                val candidate = latest.takeIf { it.versionCode > BuildConfig.VERSION_CODE }
+                status = if (candidate == null) "已是最新版本" else "发现新版本 ${candidate.version}"
+                prompt = candidate?.let { Prompt.Offer(it) }
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { status = "检查失败：${error.message ?: "无法连接 GitHub"}" }
+            finally { checking = false }
+        }
+    }
+
+    fun dismiss() {
+        when (prompt) {
+            is Prompt.Downloading -> installJob?.cancel()
+            is Prompt.Offer -> Unit
+            else -> return
+        }
+        prompt = null
+    }
+
+    fun install(context: Context) {
+        val offer = prompt as? Prompt.Offer ?: return
+        if (checking) return
+        val release = offer.release
+        prompt = Prompt.Downloading(release)
+        val previous = installJob
+        installJob = viewModelScope.launch {
+            previous?.join()
+            val updater = AppUpdater(context)
+            try {
+                withContext(Dispatchers.IO) { updater.startOrReuseDownload(release) }
+                while (true) {
+                    val current = withContext(Dispatchers.IO) { updater.progress() }
+                    checkNotNull(current) { "下载失败或已中断，请重试" }
+                    if (current.ready) break
+                    prompt = Prompt.Downloading(release, current.fraction)
+                    delay(750)
+                }
+                prompt = Prompt.Downloading(release, verifying = true)
+                val apk = withContext(Dispatchers.IO) {
+                    try {
+                        updater.verify(release)
+                    } catch (error: Exception) {
+                        updater.discardDownload()
+                        throw error
+                    }
+                }
+                prompt = Prompt.Handoff(release, apk)
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { prompt = Prompt.Offer(release, error.message ?: "无法准备安装包") }
+        }
+    }
+
+    fun launchInstaller(context: Context, launch: (Intent) -> Unit) {
+        val handoff = prompt as? Prompt.Handoff ?: return
+        if (handoff.step != Step.Ready) return
+        try {
+            if (context.packageManager.canRequestPackageInstalls()) {
+                prompt = handoff.copy(step = Step.Installer)
+                launch(AppUpdater(context).installerIntent(handoff.apk))
+            } else {
+                prompt = handoff.copy(step = Step.Permission)
+                launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
+            }
+        } catch (error: Exception) {
+            prompt = Prompt.Offer(handoff.release, error.message ?: "无法打开系统安装界面")
+        }
+    }
+
+    fun onInstallerResult(context: Context) {
+        val handoff = prompt as? Prompt.Handoff ?: return
+        prompt = when (handoff.step) {
+            Step.Permission -> if (context.packageManager.canRequestPackageInstalls()) handoff.copy(step = Step.Ready)
+                else Prompt.Offer(handoff.release, "未允许安装应用，可重试或取消")
+            Step.Installer -> null
+            Step.Ready -> return
+        }
+        // 系统结果可能早于 onResume；授权或取消返回仍属于同一次打开。
+        foreground = true
     }
 }
 
 @Composable
-internal fun AppUpdateCard() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val updater = remember { AppUpdater(context.applicationContext) }
-    val scope = rememberCoroutineScope()
-    var release by remember { mutableStateOf(updater.savedRelease()) }
-    var downloadRevision by remember { mutableIntStateOf(0) }
-    var permissionRevision by remember { mutableIntStateOf(0) }
-    var busy by remember { mutableStateOf(false) }
-    var ready by remember { mutableStateOf(false) }
-    var downloading by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf<DownloadProgress?>(null) }
-    var message by remember { mutableStateOf("点击检查正式版本") }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { permissionRevision++ }
-
-    LaunchedEffect(downloadRevision) {
-        val saved = updater.savedRelease()
-        if (saved != null && updater.downloadId != -1L) {
-            release = saved
-            downloading = true
-            ready = false
-            try {
-                while (true) {
-                    val current = withContext(Dispatchers.IO) { updater.progress() }
-                    progress = current
-                    if (current.ready) {
-                        withContext(Dispatchers.IO) { updater.verify(saved) }
-                        ready = true
-                        message = "下载完成，点击安装更新"
-                        break
-                    }
-                    message = "正在下载，可离开设置页面"
-                    delay(750)
-                }
-            } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { message = error.message ?: "更新下载失败" }
-            finally { downloading = false }
-        }
+internal fun AppUpdatePrompt(updates: AppUpdateViewModel) {
+    val context = LocalContext.current.applicationContext
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        updates.onInstallerResult(context)
     }
-    val canInstall = remember(permissionRevision) { context.packageManager.canRequestPackageInstalls() }
+    when (val prompt = updates.prompt) {
+        is AppUpdateViewModel.Prompt.Offer -> AlertDialog(
+            onDismissRequest = updates::dismiss,
+            title = { Text("发现新版本 ${prompt.release.version}") },
+            text = {
+                Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (prompt.release.notes.isNotBlank()) Text(prompt.release.notes)
+                    prompt.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = { TextButton(enabled = !updates.checking, onClick = { updates.install(context) }) { Text("安装更新") } },
+            dismissButton = { TextButton(onClick = updates::dismiss) { Text("取消") } },
+        )
+        is AppUpdateViewModel.Prompt.Downloading -> AlertDialog(
+            onDismissRequest = updates::dismiss,
+            title = { Text(if (prompt.verifying) "正在校验安装包" else "正在下载 ${prompt.release.version}") },
+            text = {
+                val progress = prompt.fraction
+                if (progress == null) LinearProgressIndicator() else LinearProgressIndicator(progress = { progress })
+            },
+            confirmButton = { TextButton(onClick = updates::dismiss) { Text("稍后安装") } },
+        )
+        is AppUpdateViewModel.Prompt.Handoff -> if (prompt.step == AppUpdateViewModel.Step.Ready) {
+            LaunchedEffect(lifecycle, prompt) {
+                lifecycle.withResumed { updates.launchInstaller(context) { launcher.launch(it) } }
+            }
+        }
+        null -> Unit
+    }
+}
+
+@Composable
+internal fun AppUpdateCard(updates: AppUpdateViewModel) {
+    val context = LocalContext.current.applicationContext
     InfoCard("应用更新") {
         Text("当前版本 ${BuildConfig.VERSION_NAME}")
-        Text(message)
-        Button(enabled = !busy && !downloading, onClick = {
-            scope.launch {
-                busy = true
-                try {
-                    val latest = withContext(Dispatchers.IO) { updater.checkRelease() }
-                    ready = ready && release?.versionCode == latest.versionCode
-                    release = latest.takeIf { it.versionCode > BuildConfig.VERSION_CODE }
-                    message = if (release == null) "已是最新版本" else "发现新版本 ${latest.version}"
-                } catch (error: CancellationException) { throw error }
-                catch (error: Exception) { message = "检查失败：${error.message ?: "无法连接 GitHub"}" }
-                finally { busy = false }
-            }
-        }) { Text(if (busy) "正在检查" else "检查更新") }
-        release?.let { candidate ->
-            Text("新版本 ${candidate.version} · ${candidate.bytes / 1024 / 1024} MB")
-            Text(candidate.notes)
-            progress?.let { current ->
-                if (downloading && current.total > 0) LinearProgressIndicator(progress = { (current.received.toFloat() / current.total).coerceIn(0f, 1f) })
-            }
-            if (!ready) OutlinedButton(enabled = !busy && !downloading, onClick = {
-                scope.launch {
-                    busy = true
-                    try {
-                        withContext(Dispatchers.IO) { updater.download(candidate) }
-                        progress = null
-                        downloadRevision++
-                    } catch (error: CancellationException) { throw error }
-                    catch (error: Exception) { message = "下载失败：${error.message}" }
-                    finally { busy = false }
-                }
-            }) { Text("下载更新") }
-            if (ready) Button(enabled = !busy, onClick = {
-                scope.launch {
-                    busy = true
-                    try {
-                        val apk = withContext(Dispatchers.IO) { updater.verify(candidate) }
-                        if (!canInstall) {
-                            permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
-                            message = "授权后返回，点击安装更新"
-                        } else updater.install(apk)
-                    } catch (error: CancellationException) { throw error }
-                    catch (error: Exception) { message = "安装失败：${error.message}" }
-                    finally { busy = false }
-                }
-            }) { Text("安装更新") }
+        Text(updates.status)
+        Button(enabled = !updates.checking && updates.prompt == null, onClick = { updates.check(context) }) {
+            Text(if (updates.checking) "正在检查" else "检查更新")
         }
     }
 }

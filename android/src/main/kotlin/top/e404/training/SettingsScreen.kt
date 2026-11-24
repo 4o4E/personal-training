@@ -31,7 +31,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun SettingsScreen(viewModel: TrainingViewModel, permissionRevision: Int, preferences: AppPreferences) {
+@Composable internal fun SettingsScreen(viewModel: TrainingViewModel, permissionRevision: Int, preferences: AppPreferences, updates: AppUpdateViewModel) {
     val context = LocalContext.current
     val repository = viewModel.repository
     val connection = remember { repository.vault.load() }
@@ -125,7 +125,7 @@ import java.time.ZoneOffset
             Choice("深浅模式", choices.appearance, Appearance.entries.map { it to it.title }, preferences::appearance)
             Text("默认跟随系统；切换外观不会重置训练、编辑内容或休息计时。", style = MaterialTheme.typography.bodySmall)
         }
-        AppUpdateCard()
+        AppUpdateCard(updates)
         InfoCard("计时与系统提醒") {
             Text(if (notifications) "通知显示已具备" else "通知未授权或提醒渠道已关闭", color = if (notifications) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
             Text(if (exact) "精确定时唤醒权限已具备" else "精确定时唤醒权限未具备", color = if (exact) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)

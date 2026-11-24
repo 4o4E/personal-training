@@ -34,13 +34,13 @@
 - **WHEN** 对应标签的后端运行包已经作为 Release 附件发布
 - **THEN** 镜像构建取得该附件并封装到运行环境，实际启动及鉴权检查通过后发布版本标签和 latest
 
-### Requirement: 私有 Release、公开 GHCR 镜像且训练资料隔离
+### Requirement: 正式发行产物和训练资料隔离
 
-源码仓库及其 GitHub Release MUST 保持私有，Release 附件仅可由有仓库访问权限的用户取得。GHCR 镜像 MUST 为公开，并可匿名拉取。个人训练记录、小米资料、业务 token、签名私钥及临时验证数据 MUST 不进入源码或公开镜像。
+正式 Release 发布到现有 GitHub 仓库；Android 更新入口使用当前公开可访问的 Release 与附件。GHCR 镜像 MUST 支持匿名拉取。个人训练记录、小米资料、业务 token、签名私钥及临时验证数据 MUST 不进入发行产物、源码或公开镜像。
 
-#### Scenario: 授权用户取得正式 Release 产物
-- **WHEN** 有仓库访问权限的用户取得已发布 APK、后端包或更新资料
-- **THEN** 请求成功且产物不包含个人训练资料或凭据
+#### Scenario: 手机取得正式 Release 更新资料
+- **WHEN** 手机请求已发布的更新资料或 APK
+- **THEN** 可通过当前 Release 的公开地址取得对应产物，产物不包含个人训练资料或凭据
 
 #### Scenario: 匿名拉取公开镜像
 - **WHEN** 未登录 GitHub 的部署端拉取 GHCR 镜像

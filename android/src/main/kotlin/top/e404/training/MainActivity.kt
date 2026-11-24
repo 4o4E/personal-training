@@ -38,6 +38,7 @@ import java.time.ZoneId
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: TrainingViewModel
+    private lateinit var updates: AppUpdateViewModel
     private var permissionRevision by mutableIntStateOf(0)
     private var pendingWorkoutIntent by mutableStateOf(false)
 
@@ -45,6 +46,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         model = ViewModelProvider(this)[TrainingViewModel::class.java]
+        updates = ViewModelProvider(this)[AppUpdateViewModel::class.java]
         val launchIntent = intent
         pendingWorkoutIntent = launchIntent?.getStringExtra("training.destination") == "workout"
         launchIntent?.removeExtra("training.destination")
@@ -52,7 +54,8 @@ class MainActivity : ComponentActivity() {
             val preferences = (application as TrainingApplication).preferences
             val choices by preferences.data.collectAsStateWithLifecycle()
             TrainingTheme(choices.appearance) {
-                TrainingApp(model, permissionRevision, preferences, pendingWorkoutIntent) { pendingWorkoutIntent = false }
+                TrainingApp(model, permissionRevision, preferences, updates, pendingWorkoutIntent) { pendingWorkoutIntent = false }
+                AppUpdatePrompt(updates)
             }
         }
     }
@@ -65,8 +68,20 @@ class MainActivity : ComponentActivity() {
         if (openWorkout) pendingWorkoutIntent = true
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // 快速从桌面返回可能只经过 onPause，不会触发 onStop。
+        updates.onBackground()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) updates.onBackground()
+    }
+
     override fun onResume() {
         super.onResume()
+        updates.onForeground(applicationContext)
         permissionRevision++
         model.action { model.repository.restoreTimer(); model.repository.enqueueSync() }
     }
@@ -83,7 +98,8 @@ private object Routes {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, preferences: AppPreferences, openWorkout: Boolean = false, consumedWorkout: () -> Unit = {}) {
+@Composable
+internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, preferences: AppPreferences, updates: AppUpdateViewModel, openWorkout: Boolean = false, consumedWorkout: () -> Unit = {}) {
     val state by viewModel.repository.data.collectAsStateWithLifecycle()
     val choices by preferences.data.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
@@ -204,7 +220,7 @@ private object Routes {
                         }
                     }
                     composable(Routes.settings) {
-                        SettingsScreen(viewModel, permissionRevision, preferences)
+                        SettingsScreen(viewModel, permissionRevision, preferences, updates)
                     }
                     composable(Routes.sessionAdjust) {
                         LaunchedEffect(state.ready, sessionForAdjust?.id) { if (state.ready && sessionForAdjust == null) nav.popBackStack() }
