@@ -30,7 +30,7 @@ fun writeBackup(
     val documents = normalizeDailySessionDocuments(cleaned)
     val manifest = backup.healthManifest ?: HealthBackupManifest("cache")
     require(manifest.scope in setOf("complete", "cache")) { "健康备份范围不正确" }
-    val export = backup.copy(formatVersion = 6, documents = documents, healthManifest = manifest)
+    val export = backup.copy(formatVersion = BUSINESS_FORMAT, documents = documents, healthManifest = manifest)
     ZipOutputStream(output).use { zip ->
         zip.putNextEntry(ZipEntry("data.json"))
         wireJson.encodeToStream(export, zip)
@@ -78,13 +78,13 @@ fun readBackup(
                 entry.isDirectory && entry.name == "media/" -> Unit
                 entry.name == "data.json" -> {
                     val decoded = wireJson.decodeFromStream<Backup>(zip)
-                    require(decoded.formatVersion in 1..6) { "不支持此数据包版本" }
+                    require(decoded.formatVersion in 1..BUSINESS_FORMAT) { "不支持此数据包版本" }
                     if (decoded.formatVersion >= 5) {
                         require(decoded.documents.filter { it.kind == Kind.session }.all {
                             it.deleted || it.isCanonicalSessionDocument()
                         }) { "版本${decoded.formatVersion}数据包必须使用canonical每日训练格式" }
                     }
-                    if (decoded.formatVersion == 6) requireNotNull(decoded.healthManifest) { "版本6数据包缺少健康清单" }
+                    if (decoded.formatVersion >= 6) requireNotNull(decoded.healthManifest) { "数据包缺少健康清单" }
                     val compatible = if (decoded.formatVersion < 3) decoded.copy(
                         documents = decoded.documents.map(::withoutDeprecatedHistoricalText)
                     ) else {
@@ -119,7 +119,7 @@ fun readBackup(
         }
     }
     val result = requireNotNull(backup) { "数据包缺少 data.json" }
-    if (result.formatVersion == 6) {
+    if (result.formatVersion >= 6) {
         val manifest = requireNotNull(result.healthManifest)
         require(manifest.scope in setOf("complete", "cache")) { "健康备份范围不正确" }
         require(healthCount == manifest.recordCount) { "健康清单记录数与数据流不一致" }

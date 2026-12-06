@@ -18,7 +18,7 @@ import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 
 private const val API_VERSION = 1
-private const val FORMAT_VERSION = 6
+private const val FORMAT_VERSION = 7
 private const val BATCH_SIZE = 500
 private const val SOURCE_ZONE = "+08:00"
 private val DATASETS = listOf("heartRate", "steps", "calories", "restingHeartRate", "sleep", "body", "activity")

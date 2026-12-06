@@ -173,11 +173,11 @@ fun CompletedTrainingScreen(session: Session, today: java.time.LocalDate, viewMo
                 if (it.type == "strength") it.muscles + it.secondaryMuscles else emptyList()
             }.orEmpty()
         }.toSet()
-        ExercisePicker(state, viewModel.repository, session.snapshot?.gymId, targets,
+        ExercisePicker(state, viewModel.repository, targets,
             type, { selectingType = null }) { exercise ->
             selectingType = null
             selectedExercise = exercise
-            pendingItem = newPlanItem(exercise, session.snapshot?.gymId, state)
+            pendingItem = newPlanItem(exercise, state)
         }
     }
     pendingItem?.let { item ->
@@ -185,9 +185,9 @@ fun CompletedTrainingScreen(session: Session, today: java.time.LocalDate, viewMo
         val positions = (0..session.items.size).map { position ->
             position to if (position == 0) "放在最前面" else "放在 ${session.exercises.single { it.id == session.items[position - 1].exerciseId }.name} 之后"
         }
-        PlanItemEditor(item, exercise, session.snapshot?.gymId, state, viewModel,
+        PlanItemEditor(item, exercise, state, viewModel,
             positions, session.items.size, { pendingItem = null; selectedExercise = null },
-            allowMeasurementChange = exercise.id.startsWith("smartworkout_")
+            allowMeasurementChange = true
         ) { revised, position ->
             viewModel.addSessionExercise(session.id, revised, exercise, position)
             pendingItem = null

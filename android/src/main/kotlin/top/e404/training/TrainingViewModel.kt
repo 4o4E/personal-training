@@ -114,6 +114,7 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
             }
         }
     }
+    fun refreshBasal(date: java.time.LocalDate) = healthAction { repository.refreshBasal(date) }
     fun refreshHealthDays(from: java.time.LocalDate, to: java.time.LocalDate) =
         healthAction { repository.refreshHealthDays(from, to) }
     fun requestCollection() {
@@ -202,10 +203,7 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
     fun prepareToday(date: java.time.LocalDate, done: () -> Unit) = action { repository.prepareToday(date); done() }
     fun appendSessionSet(sessionId: String, itemId: String) = action { repository.appendSessionSet(sessionId, itemId) }
     fun selectProgram(programId: String?) = action { repository.selectProgram(programId) }
-    fun selectPlan(programId: String, slotId: String, planId: String?) = action { repository.selectPlan(programId, slotId, planId) }
     fun selectNextOverride(programId: String, slotId: String?) = action { repository.selectNextOverride(programId, slotId) }
-    fun saveRound(program: Program, plans: List<Plan>) = action { repository.saveRound(program, plans) }
-    fun removeTrainingDocument(document: Document) = action { repository.removeTrainingDocument(document) }
     fun finish(sessionId: String, cancelled: Boolean) = action {
         repository.finishWorkout(sessionId, cancelled)
     }
@@ -217,7 +215,12 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
             if (old != null) return@updateSession session to currentTimer
             val now = System.currentTimeMillis()
             val result = SetResult(itemId, index, target.reps, target.seconds, target.load, target.side, now)
-            val revised = session.copy(results = session.results + result)
+            val items = if (item.sets[index].restSeconds == target.restSeconds) session.items else session.items.map {
+                if (it.id == item.id) it.copy(sets = it.sets.mapIndexed { i, planned ->
+                    if (i == index) planned.copy(restSeconds = target.restSeconds) else planned
+                }) else it
+            }
+            val revised = session.copy(results = session.results + result, items = items)
             val timer = if (!hasRemainingWorkoutTargets(revised) || target.restSeconds <= 0) null
                 else TimerState(now + target.restSeconds * 1000L,
                     "${session.exercises.single { it.id == item.exerciseId }.name} · 第 ${index + 1} 组", session.id, itemId, index)
@@ -242,7 +245,8 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
             val item = session.items.single { it.id == itemId }
             require(seconds > 0) { "请填写计时时长" }
             session to TimerState(System.currentTimeMillis() + seconds * 1000L,
-                "${session.exercises.single { it.id == item.exerciseId }.name} · ${sideText(item.sets[index].side)}", sessionId, itemId, index, "exercise")
+                "${session.exercises.single { it.id == item.exerciseId }.name} · ${sideText(item.sets[index].side)}", sessionId, itemId, index,
+                if (session.exercises.single { it.id == item.exerciseId }.type == "stretch") "exercise" else "timed")
         }
     }
     fun endRestTimer(expected: TimerState) = action { repository.endTimerFromNotification(expected) }
@@ -282,30 +286,31 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
     ) = action {
         repository.updateSession(sessionId) { session, timer ->
             require(session.status == "active") { "仅可调整进行中的训练" }
-            val next = replaceRemainingSessionExercise(session, originalId, replacement, exercise)
-            next to timer?.takeUnless { it.itemId == originalId && it.type == "exercise" }
+            val old = session.items.single { it.id == originalId }
+            val count = (old.nextTimePrefix.size + session.results.count { it.itemId == originalId }).coerceAtMost(replacement.sets.size - 1)
+            val remaining = replacement.copy(nextTimePrefix = replacement.sets.take(count), sets = replacement.sets.drop(count))
+            val next = replaceRemainingSessionExercise(session, originalId, remaining, exercise)
+            next to timer?.takeUnless { it.itemId == originalId && it.type != "rest" }
         }
         onSaved(replacement.id)
     }
 }
 
-/** 新动作参考同一器械上的上次实际值；找不到记录时不虚构重量或换算读数。 */
-fun newPlanItem(exercise: Exercise, gymId: String?, state: AppData, count: Int? = null): PlanItem {
-    val equipment = state.records(Kind.equipment).map { it.value<Equipment>() }
-        .firstOrNull { it.gymId == gymId && exercise.equipmentTags.firstOrNull() in it.tags }
+/** 新动作沿用未绑定旧机器的最近读数，不把不同机器上的数字当成等价重量。 */
+fun newPlanItem(exercise: Exercise, state: AppData, count: Int? = null): PlanItem {
     val previous = state.records(Kind.session).map { it.value<Session>() }.sortedWith(sessionComparator)
         .asSequence().mapNotNull { session ->
             session.results.lastOrNull { result ->
-                session.items.any { it.id == result.itemId && it.exerciseId == exercise.id && it.equipmentId == equipment?.id }
+                session.items.any { it.id == result.itemId && it.exerciseId == exercise.id && it.equipmentId == null }
             }
         }.firstOrNull()
     val previousLoad = previous?.segments?.lastOrNull()?.load ?: previous?.load
     val target = SetTarget(
         reps = if (exercise.measurement == "reps") previous?.reps ?: 10 else null,
         seconds = if (exercise.measurement == "seconds") previous?.seconds ?: exercise.defaultSeconds else null,
-        load = previousLoad?.takeUnless { it.meaning == "unknown" }, restSeconds = if (exercise.type == "stretch") 15 else 90
+        load = previousLoad, restSeconds = if (exercise.type != "strength") 15 else 90
     )
-    val size = count ?: if (exercise.type == "stretch") if (exercise.unilateral) 2 else 1 else 4
-    val sets = List(size) { index -> if (exercise.type == "stretch" && exercise.unilateral) target.copy(side = if (index % 2 == 0) "left" else "right") else target }
-    return PlanItem(newId(), exercise.id, equipment?.id, sets)
+    val size = count ?: if (exercise.type != "strength") if (exercise.unilateral) 2 else 1 else 4
+    val sets = List(size) { index -> if (exercise.type != "strength" && exercise.unilateral) target.copy(side = if (index % 2 == 0) "left" else "right") else target }
+    return PlanItem(newId(), exercise.id, sets = sets)
 }

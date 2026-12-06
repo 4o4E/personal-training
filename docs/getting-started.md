@@ -27,6 +27,16 @@ APK 输出在 `android\build\outputs\apk\release\android-release.apk`。不要�
 
 内部版本号为 `MAJOR × 1000000 + MINOR × 1000 + PATCH + 1`，次版本与修订号不超过 999。CI 签名使用 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD` 与 `ANDROID_KEY_ALIAS` 对应的 Secrets。
 
+## 手机自动化录屏验证
+
+连接已解锁的 Android 设备，安装 Python 3、ADB、scrcpy、FFmpeg，并将它们加入 PATH；使用 JDK 21：
+
+```powershell
+py -3 tools/record-round-flow.py --java-home 'D:\Jdk\dragonwell-21.0.4.0.4+7-GA'
+```
+
+脚本构建并安装独立的 `top.e404.training.e2e` 应用，离线完成首次配置、三分化编排、训练及计划编辑，输出 MP4 视频。视频按自动化操作记录标记点击位置，并在手机画面下方显示说明字幕，不遮挡界面。它不读取或覆盖正式 App 的数据。验证应用默认保留；再次运行时，确认可丢弃其测试数据后传入 `--reset-e2e`。如需完成后移除验证应用，传入 `--remove-after`；多设备时通过 `--serial` 指定设备。视频默认保存在 `.workspace/tmp/`，也可通过 `--output` 指定新文件路径。
+
 ## 服务器发行物
 
 服务器端构建可跳过 Android 工程，不需要 Android SDK：

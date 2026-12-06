@@ -170,6 +170,7 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
                 Text("$date 运动记录", style = MaterialTheme.typography.titleLarge)
                 LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(bottom = 4.dp)) {
                     healthDateDetails(state, day, expandedHealthDetails, { expandedHealthDetails = it }, expandedHealth) { expandedHealth = it }
+                    item(key = "diet") { DietDay(date.toString(), state, viewModel) }
                     previews.forEachIndexed { index, preview ->
                         item(key = "preview-$index") { Text("待训练计划 · ${preview.fullName}", style = MaterialTheme.typography.bodySmall) }
                     }
@@ -334,7 +335,6 @@ private fun SessionDraftCard(
     val canEdit = editing && session.status != "active"
     var selectingCorrection by remember(doc.id) { mutableStateOf<String?>(null) }
     var correctingExercise by remember(doc.id) { mutableStateOf<Exercise?>(null) }
-    var correctingEquipmentId by remember(doc.id) { mutableStateOf<String?>(null) }
     var correctingItemId by remember(doc.id) { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxWidth().padding(4.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(sessionTrainingLabels(session).joinToString("、"), style = MaterialTheme.typography.titleMedium)
@@ -372,38 +372,26 @@ private fun SessionDraftCard(
                 }
             }
             if (canEdit) TextButton(onClick = { correctingItemId = item.id; selectingCorrection = item.id }) {
-                Text("订正实际动作 / 器械")
+                Text("订正实际动作")
             }
             if (selectingCorrection == item.id) {
                 val targets = exercise?.let { if (it.type == "strength") it.muscles + it.secondaryMuscles else emptyList() }.orEmpty().toSet()
-                ExercisePicker(state, viewModel.repository, session.snapshot?.gymId, targets, null,
+                ExercisePicker(state, viewModel.repository, targets, null,
                     { selectingCorrection = null; correctingItemId = null }) { selected ->
                     correctingExercise = selected
-                    val matchingEquipment = state.records(Kind.equipment).map { it.value<Equipment>() }
-                        .filter { it.gymId == session.snapshot?.gymId && selected.equipmentTags.firstOrNull() in it.tags }
-                    correctingEquipmentId = equipmentId.takeIf { current -> matchingEquipment.any { it.id == current } }
                     selectingCorrection = null
                 }
             }
             if (correctingItemId == item.id && correctingExercise != null && selectingCorrection == null) {
                 val selected = correctingExercise!!
-                val matchingEquipment = state.records(Kind.equipment).map { it.value<Equipment>() }
-                    .filter { it.gymId == session.snapshot?.gymId && selected.equipmentTags.firstOrNull() in it.tags }
-                val unknown = SOURCE_UNKNOWN_EQUIPMENT_TAG in selected.equipmentTags
                 FormDialog("订正实际动作", {
                     correctingExercise = null; correctingItemId = null
                 }, {
                     update(doc, "item-${item.id}/exerciseId", selected.id)
-                    update(doc, "item-${item.id}/equipmentId", if (unknown) "" else correctingEquipmentId.orEmpty())
+                    update(doc, "item-${item.id}/equipmentId", equipmentId.takeIf { selected.id == exerciseId }.orEmpty())
                     correctingExercise = null; correctingItemId = null
                 }) {
                     Text("保留本次所有组数、读数和真实完成时间；不修改开始时计划。", style = MaterialTheme.typography.bodySmall)
-                    if (!unknown && selected.equipmentTags.isNotEmpty()) Choice(
-                        "实际器械", correctingEquipmentId,
-                        listOf(null to "不指定器械") + matchingEquipment.map { it.id to it.name },
-                        { correctingEquipmentId = it }
-                    )
-                    if (unknown) Text("器械条件未知；不关联具体器械。", style = MaterialTheme.typography.bodySmall)
                 }
             }
             if (canEdit) TextInput(
@@ -415,7 +403,8 @@ private fun SessionDraftCard(
         }
         if (canEdit) TextInput("训练反馈（可空）", fields[dayField(doc, "notes")].orEmpty(), { update(doc, "notes", it) }, singleLine = false)
         else if (session.notes.isNotBlank()) Text("反馈：${session.notes}")
-        Text("实际完成 ${session.results.size} 组", style = MaterialTheme.typography.bodySmall)
+        val summary = remember(session) { summarizeHistory(listOf(session)) }
+        Text("力量 ${summary.strengthSets} 组 · 准备活动 ${summary.warmupSets} 组 · 拉伸 ${summary.stretchSets} 组", style = MaterialTheme.typography.bodySmall)
         ActivityHeartRateChart(
             session.startedAt,
             session.endedAt,

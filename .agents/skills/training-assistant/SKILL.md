@@ -24,6 +24,9 @@ python scripts/training.py list muscle
 python scripts/training.py list activity
 python scripts/training.py get activity <活动ID>
 python scripts/training.py get plan <计划ID>
+python scripts/training.py list diet
+python scripts/training.py get diet <饮食ID>
+python scripts/training.py put diet <饮食ID> --file <保留原revision的完整Document.json>
 python scripts/training.py next <分化方案ID>
 python scripts/training.py recommend --type strength --muscles <部位ID列表> --gym <健身房ID>
 python scripts/training.py recommend --type stretch --exercises <训练动作ID列表> --gym <健身房ID>
@@ -36,13 +39,14 @@ python scripts/training.py put activity <活动ID> --file <资料JSON> --base-re
 ```
 
 上述尖括号是命令参数说明，执行时必须替换为实际查询得到的值。新资料使用独立 UUID 和 `baseRevision = 0`。编辑已有资料保留 `get` 取得的完整 Document 及其 `revision`，只修改 `data`；完整 Document 文件可以省略 `--base-revision`，工具会使用文件中原有的修订号。
+饮食记录热量回填仅修改 `data.caloriesKcal`，保留原资料与图片引用；未知为 `null`，明确零摄入才填 0。图片和饮食不走按日期分享包。
 当前方案、循环计划选择与手动下次选择是业务文档 `arrangement/current`，不是设备偏好。其 `data` 字段为 `{"id":"current","programId":"方案ID或null","selectedPlans":{"方案ID":{"slotId":"planId"}},"nextOverrides":{"方案ID":{"id":"稳定选择ID","slotId":"slotId"}}}`。用 `get arrangement current` 读取当前 revision，修改时只更新 `data` 并按该 revision 提交；新安排的 `baseRevision` 为 0。下次手动选择完成后由实际完成的 Session 消费；取消不消费，不应因取消手动清除选择。
 
 
 ## 安排训练
 
 1. 读取健身房、器械、分化方案、已有计划和最近实际训练；不猜测健身房已有器械。
-2. 查询 `next` 得到按真实组推进的下一项。每天至多一份训练记录；有至少一组实际结果即视为练过，取消保留实际组也推进，零组不推进。没有用户给定日期时只安排顺序，不假定连续每天训练。
+2. 查询 `next` 得到按真实力量组推进的下一项。每天至多一份训练记录；取消但保留力量组也算练过，仅有准备活动或拉伸不会推进轮换。
 3. 用部位和实际健身房查询多个动作候选。说明器械条件；无候选时说明缺少什么条件，不编造器械或动作。动作目录中的教学步骤为空表示没有已记录的具体形式；保留名称、部位、计量等真实字段，不用同名器械或经验补写教学。
 4. 重量优先采用用户明确调整值，其次采用相同实际器械的最近真实记录。保留每组 `kg` / `lb`、总重量 / 单只重量 / 单侧配重、负重 / 助力；不进行显示单位归一化，不把未知重量写为零，不将助力等同于负重。
 5. 力量动作通常预填 4 组，具体次数与负重按用户记录及当前要求配置；拉伸保留时长、次数、侧别及其自己的组要求。
@@ -70,7 +74,7 @@ python scripts/training.py put activity <活动ID> --file <资料JSON> --base-re
 
 ## 健康数据与服务器采集
 
-健康操作与 Android 共用同一个受鉴权 `/v1` API 和 token；不要访问源SQLite或建立助手专用接口。先读取 `GET /v1/capabilities`，只有 `formatVersion=6` 且 `healthApiVersion=1` 才使用本轮健康契约；能力不符时停止写入并按真实状态提示升级端点。
+健康操作与 Android 共用受鉴权 `/v1` API 和 token。读取 `GET /v1/capabilities` 确认 `formatVersion=7`、`backupFormatVersion=7` 和 `healthApiVersion=1`；不匹配时停止写入并提示配套升级。
 
 
 从本目录使用现有 `scripts/training.py`，凭据继续由 `TRAINING_URL` 与 `TRAINING_TOKEN` / `TRAINING_TOKEN_FILE` 提供。每条命令只返回对应接口的JSON；`health-records` 每次仅读取一页，不自动遍历后续游标。

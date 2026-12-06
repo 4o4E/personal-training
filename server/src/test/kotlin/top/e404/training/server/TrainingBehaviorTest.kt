@@ -294,7 +294,7 @@ class TrainingBehaviorTest {
             val bytes = java.io.ByteArrayOutputStream()
             Archives(source, store).export(bytes)
             val backup = readBackup(bytes.toByteArray().inputStream(), directory.resolve("activity-backup-media"))
-            assertEquals(6, backup.formatVersion)
+            assertEquals(7, backup.formatVersion)
             assertEquals(setOf(activity, hike), backup.documents.filter { it.kind == Kind.activity }.map { it.value<ActivityRecord>() }.toSet())
 
             Store(directory.resolve("activity-restored"), seed).use { restored ->
@@ -414,7 +414,7 @@ class TrainingBehaviorTest {
             val exportedBytes = java.io.ByteArrayOutputStream()
             Archives(directory.resolve("legacy-store"), store).export(exportedBytes)
             val exported = readBackup(exportedBytes.toByteArray().inputStream(), directory.resolve("backup-media-export"))
-            assertEquals(6, exported.formatVersion)
+            assertEquals(7, exported.formatVersion)
             assertEquals("修改后的反馈", exported.documents.single { it.kind == Kind.session && !it.deleted }.value<Session>().notes)
         }
         val invalid = history.copy(status = "active")
@@ -809,7 +809,7 @@ class TrainingBehaviorTest {
         }
     }
 
-    @Test fun `过去已选计划复制为稳定模板优先于历史且不使用未来计划`() {
+    @Test fun `最近实际训练优先于过去的计划且不使用未来计划`() {
         val date = LocalDate.parse("2026-10-28")
         val pushProgram = program.copy(slots = program.slots.map { if (it.id == "push") it.copy(name = "推") else it })
         val adjusted = plan("manually-adjusted", "push").copy(
@@ -825,12 +825,7 @@ class TrainingBehaviorTest {
         )!!
         assertNotEquals(adjusted.id, fromPast.id)
         assertNull(fromPast.date)
-        assertEquals(adjusted.items, fromPast.items)
-        assertEquals(adjusted.notes, fromPast.notes)
-        val copiedItem = fromPast.items.single()
-        assertEquals(7, copiedItem.sets.single().reps)
-        assertEquals(Load(24.0, "lb", "unknown"), copiedItem.sets.single().load)
-        assertEquals("动作备注", copiedItem.notes)
+        assertEquals(10, fromPast.items.single().sets.first().reps)
         assertEquals(fromPast, resolveTrainingPlan(
             pushProgram, pushProgram.slots.first(), listOf(adjusted), listOf(imported("history-push", "2026-10-27", "推")),
             mapOf("push" to adjusted.id), date

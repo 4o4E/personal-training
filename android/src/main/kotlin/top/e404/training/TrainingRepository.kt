@@ -47,70 +47,13 @@ private fun sessionDraftKey(sessionId: String) = "session-draft/$sessionId"
 private fun workoutActivityKey(sessionId: String) = "workout-activity/$sessionId"
 internal fun arrangementOverrideToConsume(previous: Session, next: Session): Pair<String, String>? {
     if (next.results.size <= previous.results.size) return null
+    val strength = next.strengthItemIds()
+    if (next.results.none { it.itemId in strength }) return null
     val programId = next.snapshot?.programId ?: return null
     val overrideId = next.arrangementOverrideId ?: return null
     return programId to overrideId
 }
 
-private fun mergePreparedSessionDraft(prepared: Session, draft: Session): Session {
-    if (draft.snapshot == prepared.snapshot) return prepared.copy(
-        items = draft.items,
-        exercises = draft.exercises,
-        notes = draft.notes,
-        skippedItems = draft.skippedItems
-    )
-
-    val originalById = draft.snapshot?.items.orEmpty().associateBy { it.id }
-    val preparedById = prepared.items.associateBy { it.id }
-    val draftById = draft.items.associateBy { it.id }
-    val items = prepared.items.map { planned ->
-        val changed = draftById[planned.id]
-        if (changed != null && changed.exerciseId == planned.exerciseId &&
-            changed.notes != originalById[planned.id]?.notes
-        ) planned.copy(notes = changed.notes) else planned
-    }
-    val carriedItems = draft.items.mapIndexedNotNull { index, item ->
-        val original = originalById[item.id]
-        val planned = preparedById[item.id]
-        val carry = item.id !in originalById ||
-            (item.notes != original?.notes && (planned == null || planned.exerciseId != item.exerciseId))
-        if (!carry) null
-        else index to if (planned != null && planned.exerciseId != item.exerciseId)
-            item.copy(id = UUID.randomUUID().toString()) else item
-    }
-    val before = linkedMapOf<String, MutableList<PlanItem>>()
-    val after = linkedMapOf<String, MutableList<PlanItem>>()
-    val unanchored = mutableListOf<PlanItem>()
-    for ((index, item) in carriedItems) {
-        val nextAnchor = draft.items.drop(index + 1).firstOrNull { candidate ->
-            preparedById[candidate.id]?.exerciseId == candidate.exerciseId
-        }?.id
-        val previousAnchor = draft.items.take(index).lastOrNull { candidate ->
-            preparedById[candidate.id]?.exerciseId == candidate.exerciseId
-        }?.id
-        when {
-            nextAnchor != null -> before.getOrPut(nextAnchor) { mutableListOf() }.add(item)
-            previousAnchor != null -> after.getOrPut(previousAnchor) { mutableListOf() }.add(item)
-            else -> unanchored += item
-        }
-    }
-    val sessionItems = buildList {
-        for (item in items) {
-            addAll(before[item.id].orEmpty())
-            add(item)
-            addAll(after[item.id].orEmpty())
-        }
-        addAll(unanchored)
-    }
-    val finalItemIds = sessionItems.mapTo(hashSetOf()) { it.id }
-    val carriedExerciseIds = carriedItems.mapTo(hashSetOf()) { it.second.exerciseId }
-    return prepared.copy(
-        items = sessionItems,
-        exercises = (prepared.exercises + draft.exercises.filter { it.id in carriedExerciseIds }).distinctBy { it.id },
-        notes = draft.notes,
-        skippedItems = prepared.skippedItems + draft.skippedItems.filter { it in finalItemIds }
-    )
-}
 internal fun validateDayHistorySessionEdit(original: Document, changed: Document) {
     val before = original.value<Session>()
     val after = changed.value<Session>()
@@ -207,8 +150,13 @@ data class AppData(
         val saved = if (!arrangementCloudRead) pendingArrangementMigration ?: record(Kind.arrangement, "current")?.value<Arrangement>()
             else record(Kind.arrangement, "current")?.value<Arrangement>() ?: pendingArrangementMigration
         val consumed = records(Kind.session).asSequence().map { it.value<Session>() }
-            .filter { it.results.isNotEmpty() }
-            .flatMap { session -> sequenceOf(session.arrangementOverrideId) + session.sourceRecords.asSequence().map { it.arrangementOverrideId } }
+            .flatMap { session ->
+                val strength = session.strengthItemIds()
+                val completed = session.results.mapNotNullTo(hashSetOf()) { r -> r.itemId.takeIf(strength::contains) }
+                val sourced = session.sourceRecords.flatMapTo(hashSetOf()) { it.itemIds }
+                sequenceOf(session.arrangementOverrideId.takeIf { completed.any { id -> id !in sourced } }) +
+                    session.sourceRecords.asSequence().filter { src -> src.itemIds.any(completed::contains) }.map { it.arrangementOverrideId }
+            }
             .filterNotNull().toSet()
         return saved?.copy(nextOverrides = saved.nextOverrides.filterValues { it.id !in consumed })
     }
@@ -216,6 +164,7 @@ data class AppData(
     fun record(kind: Kind, id: String): Document? = documents.getValue(kind)[id]?.takeUnless { it.deleted }
 }
 class ApiProblem(val status: Int, message: String) : RuntimeException(message)
+internal data class ExerciseThumb(val demo: String?, val illustration: String?)
 
 /** 界面只读取持久化成功的数据；网络等待不占用本地写入锁。 */
 class TrainingRepository(
@@ -244,9 +193,20 @@ class TrainingRepository(
     private val smartWorkoutCatalog by lazy {
         SmartWorkoutCatalog.load { name -> context.assets.open(name).bufferedReader().use { it.readText() } }
     }
-    private val smartWorkoutSources by lazy {
-        smartWorkoutCatalog.list().map { SmartWorkoutExerciseSource(it.sourceId, it.name) }
+    private val previewStems by lazy {
+        context.assets.open("exercise-previews.json").bufferedReader().use {
+            wireJson.decodeFromString<Map<String, String>>(it.readText())
+        }
     }
+    private val bundledChoices = exerciseTypes.associateWith { type -> lazy {
+        smartWorkoutCatalog.list().asSequence()
+            .filter { type == "strength" || type.uppercase() in it.categories }
+            .map { entry ->
+                val ex = requireNotNull(smartWorkoutCatalog.exercise(entry.sourceId, type))
+                val canonical = smartWorkoutCatalog.associatedExerciseId(entry.sourceId, type)
+                ExerciseChoice(if (canonical == null) ex else ex.copy(id = canonical), entry.sourceId)
+            }.toList()
+    } }
     private val bundledMedia by lazy {
         context.assets.open("catalog.json").bufferedReader().use {
             wireJson.decodeFromString<List<Document>>(it.readText())
@@ -482,13 +442,13 @@ class TrainingRepository(
             startedAt = changed.startedAt, endedAt = changed.endedAt
         ) == changed) { "历史编辑不能修改运动来源标识" }
     }
-    /** 一次确认完整保存分化、计划和安排引用，避免云端产生失效选择。 */
-    suspend fun saveRound(program: Program, plans: List<Plan>) = withContext(Dispatchers.IO) {
+    /** 分化动作和仍然有效的安排引用一起保存；已有计划文档仅用于兼容。 */
+    suspend fun saveRound(program: Program) = withContext(Dispatchers.IO) {
         initialize()
         gate.withLock {
-            val documents = listOf(document(Kind.program, program.id, program)) + plans.map { document(Kind.plan, it.id, it) }
+            val round = document(Kind.program, program.id, program)
             val prior = cache.values.associate { it.document.key() to it.document }
-            val combined = prior + documents.associateBy { it.key() }
+            val combined = prior + (round.key() to round)
             val previousArrangementDoc = combined["arrangement/current"]?.takeUnless { it.deleted }
             val previousArrangement = _data.value.arrangement ?: previousArrangementDoc?.value<Arrangement>() ?: Arrangement()
             val availablePrograms = combined.values.filter { it.kind == Kind.program && !it.deleted }.associate { it.id to it.value<Program>() }
@@ -510,7 +470,7 @@ class TrainingRepository(
             )
             val arrangementDocument = document(Kind.arrangement, "current", arrangement)
             val complete = combined + (arrangementDocument.key() to arrangementDocument)
-            val all = if (arrangementCloudRead) documents + arrangementDocument else documents
+            val all = if (arrangementCloudRead) listOf(round, arrangementDocument) else listOf(round)
             all.forEach { value ->
                 validateDocument(value, { kind -> complete.values.filter { it.kind == kind && !it.deleted } }, { kind, id -> complete["${kind.name}/$id"] })
             }
@@ -564,15 +524,6 @@ class TrainingRepository(
     suspend fun selectProgram(programId: String?) {
         initialize()
         saveArrangement { it.copy(programId = programId) }
-    }
-
-    suspend fun selectPlan(programId: String, slotId: String, planId: String?) {
-        initialize()
-        saveArrangement { arrangement ->
-            val plans = arrangement.selectedPlans[programId].orEmpty().toMutableMap()
-            if (planId == null) plans.remove(slotId) else plans[slotId] = planId
-            arrangement.copy(selectedPlans = arrangement.selectedPlans + (programId to plans))
-        }
     }
 
     suspend fun selectNextOverride(programId: String, slotId: String?) {
@@ -705,19 +656,6 @@ class TrainingRepository(
     internal suspend fun finishWorkout(id: String, cancelled: Boolean) = updateSession(id) { session, _ ->
         session.finishWorkout(cancelled, System.currentTimeMillis()) to null
     }
-    private suspend fun persistSessionDraft(session: Session, timer: TimerState?) {
-        val timerChanged = _timer.value != timer
-        database.withTransaction {
-            dao.putValue(LocalValue(sessionDraftKey(session.id), wireJson.encodeToString(session)))
-            if (timerChanged) {
-                if (timer == null) dao.removeValue("timer") else dao.putValue(LocalValue("timer", wireJson.encodeToString(timer)))
-            }
-        }
-        if (timerChanged) {
-            _timer.value = timer
-            if (timer == null) TimerEngine.cancel(context) else TimerEngine.schedule(context, timer)
-        }
-    }
     suspend fun prepareToday(date: java.time.LocalDate) = withContext(Dispatchers.IO) {
         initialize()
         var changedData = false
@@ -751,45 +689,26 @@ class TrainingRepository(
             val sessions = list(Kind.session).map { it.value<Session>() }
             val plans = list(Kind.plan).map { it.value<Plan>() }
             val arrangement = _data.value.arrangement
-            val persistedArrangement = lookup(Kind.arrangement, "current")?.takeUnless { it.deleted }?.value<Arrangement>()
-            val arrangementToSave = persistedArrangement ?: _data.value.pendingArrangementMigration ?: Arrangement()
             val program = arrangement?.programId?.let { id -> lookup(Kind.program, id)?.value<Program>() }
             val dated = plans.filter { it.date == date.toString() }.minByOrNull { it.id }
             val selectedPlans = program?.let { arrangement?.selectedPlans?.get(it.id).orEmpty() }.orEmpty()
-            val resolvedBySlot = linkedMapOf<String, Plan>()
-            val generatedTemplates = linkedMapOf<String, Plan>()
-            val nextSelection = selectedPlans.toMutableMap()
-            if (program != null) {
-                for (candidateSlot in program.slots) {
-                    val candidate = resolveTrainingPlan(program, candidateSlot, plans, sessions, selectedPlans, date)
-                        ?: continue
-                    if (candidate.date != null) continue
-                    resolvedBySlot[candidateSlot.id] = candidate
-                    val existingTemplate = lookup(Kind.plan, candidate.id)?.takeUnless { it.deleted }?.value<Plan>()
-                    if (candidate.id.startsWith("template-") && existingTemplate != candidate)
-                        generatedTemplates[candidate.id] = candidate
-                    nextSelection[candidateSlot.id] = candidate.id
-                }
-            }
             val slot = program?.let { currentProgram ->
                 val override = arrangement?.nextOverrides?.get(currentProgram.id)
                 val explicitlyPlannedSlot = dated?.takeIf {
                     it.programId == currentProgram.id && it.slotId != null
                 }?.slotId
-                explicitlyPlannedSlot?.let { id -> currentProgram.slots.singleOrNull { it.id == id } }
-                    ?: nextSlot(currentProgram, sessions, override)
+                if (override != null) nextSlot(currentProgram, sessions, override)
+                else explicitlyPlannedSlot?.let { id -> currentProgram.slots.singleOrNull { it.id == id } }
+                    ?: nextSlot(currentProgram, sessions)
             }
-            val resolved = dated ?: slot?.let { resolvedBySlot[it.id] }
-                ?: if (program != null && slot != null)
-                    resolveTrainingPlan(program, slot, plans, sessions, selectedPlans, date)
-                else null
+            val resolved = if (program != null && slot != null)
+                resolveTrainingPlan(program, slot, plans, sessions, selectedPlans, date)
+            else dated
             if (resolved == null) {
                 _preparedTraining.value = null
                 return@withLock
             }
-            require(resolved.items.isNotEmpty()) { "当日训练计划尚未添加动作" }
-            val plansToResolve = (resolvedBySlot.values + listOfNotNull(dated, resolved)).distinctBy { it.id }
-            val requiredExerciseIds = plansToResolve.flatMap { plan -> plan.items.map { it.exerciseId } }.distinct()
+            val requiredExerciseIds = resolved.items.map { it.exerciseId }.distinct()
             val historicalExercises = sessions.sortedWith(sessionComparator)
                 .asSequence()
                 .flatMap { it.exercises.asSequence() }
@@ -810,17 +729,8 @@ class TrainingRepository(
                     ?: throw IllegalArgumentException("训练计划引用的动作资料不存在：$id")
             }
 
-            val updatedArrangement = if (program != null && nextSelection != selectedPlans) {
-                arrangementToSave.copy(
-                    programId = program.id,
-                    selectedPlans = arrangementToSave.selectedPlans + (program.id to nextSelection)
-                )
-            } else null
             val exerciseDocuments = missingSnapshots.map { snapshot -> document(Kind.exercise, snapshot.id, snapshot) }
-            val planDocuments = generatedTemplates.values.map { document(Kind.plan, it.id, it) }
-            val arrangementDocument = updatedArrangement?.let { document(Kind.arrangement, "current", it) }
-                ?.takeIf { arrangementCloudRead }
-            val documentsToWrite = exerciseDocuments + planDocuments + listOfNotNull(arrangementDocument)
+            val documentsToWrite = exerciseDocuments
             if (documentsToWrite.isNotEmpty()) {
                 val complete = cache.values.associate { it.document.key() to it.document } +
                     documentsToWrite.associateBy { it.key() }
@@ -837,24 +747,8 @@ class TrainingRepository(
                 }
                 database.withTransaction {
                     dao.putAll(entries.map { it.row() })
-                    if (!arrangementCloudRead && updatedArrangement != null) {
-                        dao.putValue(LocalValue("arrangement-migration", wireJson.encodeToString(updatedArrangement)))
-                        dao.putValue(LocalValue("arrangement-migration-dirty", "true"))
-                    }
                 }
                 install(entries)
-                if (!arrangementCloudRead && updatedArrangement != null) {
-                    arrangementMigrationDirty = true
-                    _data.update { it.copy(pendingArrangementMigration = updatedArrangement) }
-                }
-                changedData = true
-            } else if (!arrangementCloudRead && updatedArrangement != null) {
-                database.withTransaction {
-                    dao.putValue(LocalValue("arrangement-migration", wireJson.encodeToString(updatedArrangement)))
-                    dao.putValue(LocalValue("arrangement-migration-dirty", "true"))
-                }
-                arrangementMigrationDirty = true
-                _data.update { it.copy(pendingArrangementMigration = updatedArrangement) }
                 changedData = true
             }
             val overrideId = program?.id?.let { programId ->
@@ -865,9 +759,7 @@ class TrainingRepository(
                 startedAt = null, endedAt = null, status = "active", items = resolved.items,
                 arrangementOverrideId = overrideId, splitSlotName = slot?.name, localDate = date.toString()
             )
-            val draft = dao.value(sessionDraftKey(dailyId))?.let { wireJson.decodeFromString<Session>(it) }
-            _preparedTraining.value = draft?.takeIf { it.results.isEmpty() && it.localDate == date.toString() }
-                ?.let { mergePreparedSessionDraft(prepared, it) } ?: prepared
+            _preparedTraining.value = prepared
         }
         if (changedData) enqueueSync()
     }
@@ -932,17 +824,29 @@ class TrainingRepository(
             val persistExisting = saved != null &&
                 (saved.status == "active" || saved.results.isNotEmpty() || sessionTimer != null)
             val shouldPersist = persistExisting || began
-            val session = if (shouldPersist) {
+            if (shouldPersist) {
                 val updatedAt = operationAt.takeIf { next != current || requestedTimer != sessionTimer }
                 persistSession(next, timer, updatedAt)
                 persisted = true
-                next
-            } else {
-                persistSessionDraft(next, timer)
-                next
             }
-            _preparedTraining.value = session
-            completedOverride = arrangementOverrideToConsume(current, session)
+            if (next.results.isEmpty()) {
+                // Editors call updateSession only on explicit save. The persistent start belongs to the slot, not the date.
+                val snapshot = next.snapshot
+                val programDoc = snapshot?.programId?.let { lookup(Kind.program, it) }
+                if (programDoc != null && (next.items != current.items || next.skippedItems != current.skippedItems) && next.status == "active") {
+                    val program = programDoc.value<Program>()
+                    val items = next.items.filterNot { it.id in next.skippedItems }
+                    val revised = program.copy(slots = program.slots.map { slot -> if (slot.id == snapshot.slotId)
+                        slot.copy(start = SlotStart(items, snapshot.gymId, next.localDate, operationAt, snapshot.notes)) else slot })
+                    val doc = document(Kind.program, program.id, revised).copy(revision = programDoc.revision)
+                    validateDocument(doc, ::list, ::lookup)
+                    val entry = Cached(doc, true, cache[doc.key()]?.remote)
+                    dao.put(entry.row()); install(listOf(entry))
+                    persisted = true
+                }
+            }
+            _preparedTraining.value = next
+            completedOverride = arrangementOverrideToConsume(current, next)
             if (shouldPersist) reconcileWorkoutDeadlineLocked(System.currentTimeMillis())
         }
         completedOverride?.let { (programId, id) ->
@@ -1025,7 +929,7 @@ class TrainingRepository(
                 ?: throw IllegalArgumentException("该动作没有实际完成组，不能追加训练组")
             require((0..last.setIndex).all { it in completed }) { "已完成组索引不连续，无法追加目标组" }
             val exercise = session.exercises.single { it.id == item.exerciseId }
-            val defaultRest = if (exercise.type == "stretch") 15 else 90
+            val defaultRest = if (exercise.type == "strength") 90 else 15
             fun targetFrom(result: SetResult, restSeconds: Int) = SetTarget(
                 reps = result.segments.lastOrNull()?.reps ?: result.reps,
                 seconds = result.seconds,
@@ -1061,7 +965,7 @@ class TrainingRepository(
             val current = _timer.value ?: return@withLock false
             val sameTimer = current.sessionId == expected.sessionId && current.itemId == expected.itemId &&
                 current.setIndex == expected.setIndex && current.deadline == expected.deadline && current.type == expected.type
-            if (!sameTimer || current.type != "rest") return@withLock false
+            if (!sameTimer) return@withLock false
             dao.removeValue("timer")
             _timer.value = null
             TimerEngine.cancel(context)
@@ -1076,7 +980,7 @@ class TrainingRepository(
             when {
                 current == null -> TimerEngine.clearActive(context)
                 current.type != "rest" && current.notified && current.alertDismissed -> TimerEngine.finishExercise(context)
-                else -> TimerEngine.schedule(context, current, clearFinished = false)
+                else -> TimerEngine.schedule(context, current)
             }
         }
     }
@@ -1092,22 +996,8 @@ class TrainingRepository(
                 val notified = current.copy(notified = true)
                 dao.putValue(LocalValue("timer", wireJson.encodeToString(notified)))
                 _timer.value = notified
-                TimerEngine.notifyFinished(context, notified)
-                TimerEngine.schedule(context, notified, clearFinished = false)
+                TimerEngine.schedule(context, notified)
             }
-        }
-    }
-    suspend fun dismissTimerAlert(expected: TimerState) = withContext(Dispatchers.IO) {
-        initialize(triggerStartupSync = false)
-        gate.withLock {
-            val current = _timer.value ?: return@withLock
-            val sameTimer = current.sessionId == expected.sessionId && current.itemId == expected.itemId &&
-                current.setIndex == expected.setIndex && current.deadline == expected.deadline && current.type == expected.type
-            if (!sameTimer || !current.notified || current.alertDismissed) return@withLock
-            val dismissed = current.copy(alertDismissed = true)
-            dao.putValue(LocalValue("timer", wireJson.encodeToString(dismissed)))
-            _timer.value = dismissed
-            context.getSystemService(android.app.NotificationManager::class.java).cancel(TimerEngine.FINISHED)
         }
     }
 
@@ -1427,6 +1317,20 @@ class TrainingRepository(
         }
     }
 
+    suspend fun refreshBasal(date: LocalDate) = withContext(Dispatchers.IO) {
+        val day = date.toString()
+        val key = "diet-basal/$day"
+        fun display(value: BasalMeasurement) = _data.update { it.copy(health = it.health.copy(basalByDate = it.health.basalByDate + (day to value))) }
+        dao.value(key)?.let { display(wireJson.decodeFromString<BasalMeasurement>(it)) }
+        val connection = vault.load()
+        if (connection.configured) {
+            val response = client.get("${connection.url}/v1/health/basal") { bearerAuth(connection.token); url { parameters.append("date", day) } }
+            requireSuccess(response)
+            val value = response.body<BasalMeasurement>()
+            dao.putValue(LocalValue(key, wireJson.encodeToString(value))); display(value)
+        }
+    }
+
     private suspend fun fetchHealthDays(connection: BackendConnection, from: LocalDate, to: LocalDate): HealthDaysResponse {
         val response = client.get("${connection.url}/v1/health/days") {
             bearerAuth(connection.token)
@@ -1479,20 +1383,22 @@ class TrainingRepository(
     }
 
     suspend fun loadExerciseGuide(exerciseId: String): ExerciseGuideResult = withContext(Dispatchers.IO) {
-        smartWorkoutCatalog.guideForExercise(exerciseId)?.localResult()
+        val selected = selectedExerciseTeaching(exerciseId)
+        (selected?.let { smartWorkoutCatalog.guide(it.sourceId) } ?: smartWorkoutCatalog.guideForExercise(exerciseId))?.localResult()
             ?: loadGuide("exercise-guide/$exerciseId", "/v1/exercise-guide/${exerciseId.encodeURLPathPart()}")
     }
 
-    suspend fun loadSmartWorkoutExerciseGuide(sourceId: String): ExerciseGuideResult = withContext(Dispatchers.IO) {
-        smartWorkoutCatalog.guide(sourceId)?.localResult()
-            ?: ExerciseGuideResult(null, ExerciseGuideStatus.notAssociated)
-    }
-
-    internal suspend fun exerciseCardImageUrl(exerciseId: String): String? = withContext(Dispatchers.IO) {
+    /** A visible thumbnail must not initiate a full-size media or guide request. */
+    internal suspend fun exercisePreview(exerciseId: String, media: Media?): ExerciseThumb = withContext(Dispatchers.IO) {
         val selected = selectedExerciseTeaching(exerciseId)
-        selected?.let { smartWorkoutCatalog.guide(it.sourceId)?.imageUrl }
-            ?: smartWorkoutCatalog.guideForExercise(exerciseId)?.imageUrl
-            ?: dao.value("exercise-guide/$exerciseId")?.let { wireJson.decodeFromString<ExerciseGuide>(it).imageUrl }
+        val url = if (selected != null) smartWorkoutCatalog.guide(selected.sourceId)?.videoUrl
+        else smartWorkoutCatalog.guideForExercise(exerciseId)?.videoUrl
+            ?: dao.value("exercise-guide/$exerciseId")?.let { wireJson.decodeFromString<ExerciseGuide>(it).videoUrl }
+        val demo = url?.let(previewStems::get)
+        val illustration = media?.takeIf { demo == null && isBundledMedia(it) }?.let {
+            "file:///android_asset/exercise-illustrations/${it.fileName}" + if (it.mimeType == "image/svg+xml") "" else ".webp"
+        }
+        ExerciseThumb(demo, illustration)
     }
 
     private fun SmartWorkoutGuide.localResult() = ExerciseGuideResult(
@@ -1500,14 +1406,8 @@ class TrainingRepository(
         ExerciseGuideStatus.available
     )
 
-    suspend fun selectedExerciseTeaching(exerciseId: String): SmartWorkoutExerciseSource? = withContext(Dispatchers.IO) {
+    private suspend fun selectedExerciseTeaching(exerciseId: String): SmartWorkoutExerciseSource? = withContext(Dispatchers.IO) {
         dao.value("exercise-teaching-selection/$exerciseId")?.let { wireJson.decodeFromString<SmartWorkoutExerciseSource>(it) }
-    }
-
-    suspend fun selectExerciseTeaching(exerciseId: String, source: SmartWorkoutExerciseSource?) = withContext(Dispatchers.IO) {
-        val key = "exercise-teaching-selection/$exerciseId"
-        if (source == null) dao.removeValue(key)
-        else dao.putValue(LocalValue(key, wireJson.encodeToString(source)))
     }
 
     private suspend fun loadGuide(key: String, path: String): ExerciseGuideResult = withContext(Dispatchers.IO) {
@@ -1557,11 +1457,16 @@ class TrainingRepository(
     }
 
 
-    suspend fun loadSmartWorkoutExercises(): List<SmartWorkoutExerciseSource> =
-        withContext(Dispatchers.IO) { smartWorkoutSources }
+    internal suspend fun exerciseChoices(type: String, documents: Map<String, Document>): List<ExerciseChoice> = withContext(Dispatchers.Default) {
+        val saved = documents.values.asSequence().filterNot { it.deleted }.map { it.value<Exercise>() }.filter { it.type == type }
+        mergeExerciseChoices(bundledChoices.getValue(type).value, saved, documents.keys)
+    }
 
-    suspend fun selectSmartWorkoutExercise(sourceId: String, type: String): Exercise = withContext(Dispatchers.IO) {
-        require(type == "strength" || type == "stretch") { "动作类型无效" }
+    internal suspend fun selectExercise(choice: ExerciseChoice): Exercise =
+        choice.sourceId?.let { selectSmartWorkoutExercise(it, choice.exercise.type) } ?: choice.exercise
+
+    private suspend fun selectSmartWorkoutExercise(sourceId: String, type: String): Exercise = withContext(Dispatchers.IO) {
+        require(type in setOf("strength", "stretch", "warmup")) { "动作类型无效" }
         initialize()
         val associatedId = smartWorkoutCatalog.associatedExerciseId(sourceId, type)
         var saved = false
@@ -1709,10 +1614,10 @@ class TrainingRepository(
 
     private suspend fun checkCapabilities(connection: BackendConnection) {
         val response = client.get("${connection.url}/v1/capabilities") { bearerAuth(connection.token) }
-        if (response.status.value == 404) throw ApiProblem(404, "后端版本过旧，需先升级到支持业务/备份格式6及健康接口1的版本；手机本机资料与待上传训练已保留")
+        if (response.status.value == 404) throw ApiProblem(404, "后端版本过旧，需先升级到支持业务/备份格式${BUSINESS_FORMAT}及健康接口1的版本；本机资料已保留")
         requireSuccess(response)
         val capabilities = response.body<HealthCapabilities>()
-        require(capabilities.formatVersion == 6 && capabilities.backupFormatVersion == 6 &&
+        require(capabilities.formatVersion == BUSINESS_FORMAT && capabilities.backupFormatVersion == BUSINESS_FORMAT &&
             capabilities.healthApiVersion == 1) {
             "后端契约不兼容（业务格式${capabilities.formatVersion}、备份格式${capabilities.backupFormatVersion}、健康接口${capabilities.healthApiVersion}）；请先升级后端，手机资料保持不变"
         }
@@ -1806,17 +1711,66 @@ class TrainingRepository(
     }
     private fun openMedia(name: String): InputStream? = File(mediaDirectory, name).takeIf { it.isFile }?.inputStream()
 
-    suspend fun addPhoto(uri: Uri, name: String): Media = withContext(Dispatchers.IO) {
+    private suspend fun encodePhoto(uri: Uri, name: String): Media {
         // 图库实拍可能依赖 EXIF 方向，复用图像加载器处理旋转和采样。
         val decoded = context.imageLoader.execute(ImageRequest.Builder(context).data(uri).size(1600).allowHardware(false).memoryCachePolicy(CachePolicy.DISABLED).build())
-        require(decoded is SuccessResult) { "无法读取器械图片，请重新选择图片" }
+        require(decoded is SuccessResult) { "无法读取图片，请重新选择图片" }
         val bitmap = decoded.drawable.toBitmap()
         val id = UUID.randomUUID().toString()
         val item = Media(id, name, "$id.jpg", "image/jpeg", "用户图片")
-        File(mediaDirectory, item.fileName).outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)) { "无法保存图片" } }
+        val file = File(mediaDirectory, item.fileName)
+        try { file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)) { "无法保存图片" } } }
+        catch (e: Exception) { file.delete(); throw e }
+        return item
+    }
+
+    suspend fun addPhoto(uri: Uri, name: String): Media = withContext(Dispatchers.IO) {
+        val item = encodePhoto(uri, name)
+        val id = item.id
         val doc = document(Kind.media, id, item)
         save(doc, doc)
         item
+    }
+
+    private fun storeMealPhoto(uri: Uri): Media {
+        val id = UUID.randomUUID().toString()
+        val temporary = File(mediaDirectory, "$id.part")
+        try {
+            requireNotNull(context.contentResolver.openInputStream(uri)) { "无法读取饮食照片" }.use { input ->
+                temporary.outputStream().use { input.copyTo(it) }
+            }
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(temporary.path, bounds)
+            val mime = bounds.outMimeType
+            val extension = requireNotNull(photoExtensions[mime]) { "此设备无法读取选中的照片格式" }
+            require(bounds.outWidth > 0 && bounds.outHeight > 0) { "照片资料不完整" }
+            val photo = Media(id, "饮食照片", "$id.$extension", mime, "用户图片")
+            Files.move(temporary.toPath(), File(mediaDirectory, photo.fileName).toPath(), StandardCopyOption.ATOMIC_MOVE)
+            return photo
+        } finally { temporary.delete() }
+    }
+
+    /** A failed multi-photo import must not sync a partial meal or orphan photos. */
+    suspend fun saveMeal(entry: DietEntry, uris: List<Uri>, original: Document) = withContext(Dispatchers.IO) {
+        initialize()
+        val photos = mutableListOf<Media>()
+        var committed = false
+        try {
+            for (uri in uris) photos += storeMealPhoto(uri)
+            val images = photos.map { document(Kind.media, it.id, it) }
+            val meal = document(Kind.diet, entry.id, entry.copy(mediaIds = entry.mediaIds + photos.map { it.id }))
+            gate.withLock {
+                val added = images.associateBy { it.id }
+                validateDocument(meal, ::list, { kind, id -> if (kind == Kind.media) added[id] ?: lookup(kind, id) else lookup(kind, id) })
+                val old = cache[meal.key()]
+                val base = if (old != null && old.document.data == original.data && !old.document.deleted) old.document.revision else original.revision
+                val entries = images.map { Cached(it, true) } + Cached(meal.copy(revision = base), true, old?.remote ?: old?.document?.takeIf { it.revision != base })
+                database.withTransaction { dao.putAll(entries.map { it.row() }) }
+                committed = true
+                install(entries)
+            }
+        } finally { if (!committed) photos.forEach { File(mediaDirectory, it.fileName).delete() } }
+        enqueueSync()
     }
 
     suspend fun export(output: OutputStream) = withContext(Dispatchers.IO) {

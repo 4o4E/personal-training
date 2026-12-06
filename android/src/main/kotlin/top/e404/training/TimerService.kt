@@ -32,6 +32,15 @@ class TimerService : Service() {
     private var screenReceiverRegistered = false
     private var timerJob: Job? = null
     private var activeBuilder: NotificationCompat.Builder? = null
+    private var builderTimer: TimerState? = null
+    private fun builderFor(timer: TimerState, now: Long): NotificationCompat.Builder {
+        val identity = timer.copy(notified = false, alertDismissed = false)
+        if (builderTimer != identity) {
+            activeBuilder = TimerEngine.activeBuilder(this, timer, now)
+            builderTimer = identity
+        }
+        return requireNotNull(activeBuilder)
+    }
     private var wakeLock: PowerManager.WakeLock? = null
     private var wakeLockDeadline: Long? = null
     private val alertPlayback = AlertPlayback()
@@ -59,13 +68,9 @@ class TimerService : Service() {
         val timer = wireJson.decodeFromString(TimerState.serializer(), encoded)
         updateWakeLock(timer)
         val now = System.currentTimeMillis()
-        val builder = activeBuilder
-        if (builder == null) {
-            activeBuilder = TimerEngine.activeBuilder(this, timer, now)
-        } else {
-            TimerEngine.updateActive(builder, timer, now)
-        }
-        val notification = requireNotNull(activeBuilder).build()
+        // A new timer requires a new action identity, not a new notification ID.
+        if (timerJob != null && builderTimer == timer.copy(notified = false, alertDismissed = false)) return START_NOT_STICKY
+        val notification = builderFor(timer, now).build()
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(TimerEngine.ACTIVE, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -103,21 +108,20 @@ class TimerService : Service() {
                                     return@collectLatest
                                 }
                                 val builderNow = System.currentTimeMillis()
-                                TimerEngine.updateActive(requireNotNull(activeBuilder), state, builderNow)
-                                TimerEngine.postActive(this@TimerService, requireNotNull(activeBuilder))
+                                val builder = builderFor(state, builderNow)
+                                TimerEngine.updateActive(builder, state, builderNow)
+                                TimerEngine.postActive(this@TimerService, builder)
                                 val remaining = state.deadline - builderNow
                                 val nextDisplayChange = if (remaining > 0L) {
                                     (remaining - 1L) % 1000L + 1L
                                 } else {
                                     1000L - ((builderNow - state.deadline).coerceAtLeast(0L) % 1000L)
                                 }
+                                if (state.type != "rest" && state.notified) return@collectLatest
                                 if (isScreenOn) {
                                     delay(nextDisplayChange)
                                 } else if (!state.notified) {
                                     delay(remaining.coerceAtLeast(1L))
-                                } else if (state.type != "rest") {
-                                    repository.timer.first { it == null || it.alertDismissed }
-                                    return@collectLatest
                                 } else {
                                     screenOn.first { it }
                                 }

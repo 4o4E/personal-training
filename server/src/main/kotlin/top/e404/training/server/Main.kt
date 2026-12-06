@@ -102,6 +102,10 @@ fun Application.trainingApplication(
                     call.respond(withContext(Dispatchers.IO) { store.healthImport(call.receive<HealthImportRequest>()) })
                 }
                 get("/health/status") { call.respond(withContext(Dispatchers.IO) { store.healthStatus() }) }
+                get("/health/basal") {
+                    val date = LocalDate.parse(requireNotNull(call.request.queryParameters["date"]) { "缺少日期" })
+                    call.respond(withContext(Dispatchers.IO) { store.basalAt(date) })
+                }
                 get("/health/days") {
                     val from = LocalDate.parse(requireNotNull(call.request.queryParameters["from"]) { "缺少from日期" })
                     val to = LocalDate.parse(requireNotNull(call.request.queryParameters["to"]) { "缺少to日期" })
@@ -163,7 +167,7 @@ fun Application.trainingApplication(
                 }
                 get("/recommendations") {
                     val type = call.request.queryParameters["type"] ?: "strength"
-                    require(type in setOf("strength", "stretch")) { "推荐类型不正确" }
+                    require(type in exerciseTypes) { "推荐类型不正确" }
                     val muscleIds = call.request.queryParameters["muscles"]?.split(',')?.filter { it.isNotBlank() }?.toMutableSet() ?: mutableSetOf()
                     val sourceIds = call.request.queryParameters["exercises"]?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
                     val docs = withContext(Dispatchers.IO) { store.list() }
@@ -173,7 +177,7 @@ fun Application.trainingApplication(
                         require(ex.type == "strength") { "对应拉伸的来源必须是力量训练动作，其他情况请按部位筛选" }
                         muscleIds.addAll(ex.muscles); muscleIds.addAll(ex.secondaryMuscles)
                     }
-                    call.respond(recommendExercises(exercises, muscleIds, call.request.queryParameters["gymId"], docs.filter { it.kind == Kind.equipment }.map { it.value<Equipment>() }, type))
+                    call.respond(recommendExercises(exercises, muscleIds, type))
                 }
                 get("/smartworkout/exercises") {
                     call.respond(smartWorkout.list())
@@ -187,7 +191,7 @@ fun Application.trainingApplication(
                 post("/smartworkout/exercises/{sourceId}/select") {
                     val sourceId = call.parameters["sourceId"]!!
                     val request = call.receive<SmartWorkoutSelectionRequest>()
-                    require(request.type in setOf("strength", "stretch")) { "动作类型必须来自当前训练或拉伸添加上下文" }
+                    require(request.type in exerciseTypes) { "动作类型不正确" }
                     val existingId = smartWorkout.associatedExerciseId(sourceId, request.type)
                     if (existingId != null) {
                         val existing = withContext(Dispatchers.IO) { store.get(Kind.exercise, existingId) }
@@ -272,8 +276,11 @@ fun Application.trainingApplication(
     }
 }
 
-fun mediaMime(name: String): String = when (name.substringAfterLast('.').lowercase()) {
-    "webp" -> "image/webp"; "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"
-    "gif" -> "image/gif"; "svg" -> "image/svg+xml"
-    else -> throw IllegalArgumentException("不支持此素材文件类型")
+fun mediaMime(name: String): String {
+    val ext = name.substringAfterLast('.').lowercase()
+    return when (ext) {
+        "jpeg" -> "image/jpeg"
+        "svg" -> "image/svg+xml"
+        else -> photoExtensions.entries.firstOrNull { it.value == ext }?.key ?: throw IllegalArgumentException("不支持此素材文件类型")
+    }
 }

@@ -19,6 +19,7 @@ android {
         targetSdk = 36
         versionCode = rootProject.extra["androidVersionCode"] as Int
         versionName = project.version.toString()
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     if (releaseSigningPath != null) signingConfigs.create("release") {
         storeFile = file(releaseSigningPath)
@@ -31,8 +32,8 @@ android {
         if (releaseSigningPath != null) signingConfig = signingConfigs.getByName("release")
     }
     buildTypes.getByName("debug") {
-        applicationIdSuffix = ".debug"
-        resValue("string", "app_name", "个人训练·验证")
+        applicationIdSuffix = if (providers.gradleProperty("trainingE2e").isPresent) ".e2e" else ".debug"
+        resValue("string", "app_name", if (providers.gradleProperty("trainingE2e").isPresent) "个人训练·自动验证" else "个人训练·验证")
     }
     buildTypes.getByName("release").resValue("string", "app_name", "个人训练")
     buildFeatures { compose = true; buildConfig = true }
@@ -40,6 +41,7 @@ android {
     packaging { resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/INDEX.LIST") }
 }
 android.sourceSets.getByName("main").assets.srcDir(rootProject.file("shared/src/main/resources"))
+android.sourceSets.getByName("test").resources.srcDir(rootProject.file("shared/src/main/resources"))
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 ksp { arg("room.schemaLocation", file("schemas").absolutePath) }
 dependencies {
@@ -67,5 +69,9 @@ dependencies {
     implementation("io.coil-kt:coil-svg:2.7.0")
     implementation("io.coil-kt:coil-gif:2.7.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    androidTestImplementation(platform("androidx.compose:compose-bom:2025.12.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.6.2")
     testImplementation(kotlin("test-junit"))
 }

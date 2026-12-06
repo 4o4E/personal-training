@@ -48,15 +48,16 @@
 | `POST /v1/health/import` | 按单数据集分批幂等提交健康记录 | `HealthImportResult` |
 | `GET /v1/health/status` | 读取已覆盖日期、修订和采集状态 | `HealthStatus` |
 | `GET /v1/health/days?from=YYYY-MM-DD&to=YYYY-MM-DD` | 读取包含端点的有限范围日汇总 | `HealthDaysResponse` |
+| `GET /v1/health/basal?date=YYYY-MM-DD` | 最近一条不晚于该日且含有效基础代谢的小米身体测量 | `{"date":"YYYY-MM-DD","kcal":1600.0}`，缺失时两字段为空 |
 | `GET /v1/health/records?date=YYYY-MM-DD&dataset=heartRate&cursor=` | 读取指定日期/数据集的有界详情页 | `HealthRecordsPage` |
 | `POST /v1/health/collection/request` | 请求或合并一次服务器采集 | `HealthCollectionRequestResult` |
 | `POST /v1/health/collection/state` | 由采集器报告 started/submitted/succeeded/failed | `HealthCollectionState` |
 | `GET /v1/history?from=YYYY-MM-DD&to=YYYY-MM-DD` | 按真实 UTC+8 训练日期查询，包含两端日期 | `HistorySummary` |
-| `GET /v1/recommendations?type=strength&muscles=chest,triceps&gymId=ID` | 按部位和实际器械选择训练候选 | `Exercise[]` |
-| `GET /v1/recommendations?type=stretch&exercises=ID1,ID2&gymId=ID` | 按所选动作的主要及辅助部位推荐拉伸 | `Exercise[]`，不会写入计划 |
+| `GET /v1/recommendations?type=strength&muscles=chest,triceps` | 按部位选择训练候选 | `Exercise[]` |
+| `GET /v1/recommendations?type=stretch&exercises=ID1,ID2` | 按所选动作的主要及辅助部位推荐拉伸 | `Exercise[]`，不会写入计划 |
 | `GET /v1/smartworkout/exercises` | 查询网站来源动作轻量目录 | 来源标识、名称及已知分类/器械 |
 | `GET /v1/smartworkout/exercises/{sourceId}/guide` | 不创建动作地查看网站教学 | 来源、线上媒体地址、说明、步骤、提示及常见错误；不存在时 404 |
-| `POST /v1/smartworkout/exercises/{sourceId}/select` | 按当前训练或拉伸入口选择来源动作 | 提交 `{"type":"strength"}` 或 `{"type":"stretch"}`；返回确认后的动作 `Document` |
+| `POST /v1/smartworkout/exercises/{sourceId}/select` | 按训练、准备活动或拉伸选择来源动作 | `type` 取 `strength`、`warmup`、`stretch`；准备活动限 WARMUP 类别 |
 | `GET /v1/exercise-guide/{exerciseId}` | 按现有或已选动作身份读取网站教学 | 同上，不存在时 404 |
 | `GET /v1/programs/{id}/next` | 按已完成训练与当前手动选择计算下一项 | `SplitSlot` |
 | `GET /v1/files/{name}` | 下载通过后端保存的用户上传图像（如器械图片） | 实际图像字节，缺失时 404；不提供公开来源图解或 SmartWorkout 媒体 |
@@ -76,11 +77,11 @@
 - `Media`：`id`、`name`、不可变 `fileName`、`mimeType`、来源 `source` 和 `sourceUrl`；公开来源媒体使用线上地址，由安卓手机直接从来源下载并缓存在本机，不存入后端文件存储或发行包。
 - `Exercise`：名称、动作类型、主要/辅助部位、器械类别、步骤、素材引用、单双侧及计量方式。空步骤表示没有记录教学说明，不可据此推测动作形式。
 - 动作与素材身份独立。用户上传图像使用新的不可变文件名，再更新素材引用；公开来源媒体保留来源地址并由手机缓存。用户上传的器械图片通过 `/v1/files` 上传，并随后端资料备份；公开来源图片及 SmartWorkout 图片、视频不经过这些文件接口，也不进入后端备份。
-- 网站来源动作在用户选择后才创建对应动作文档；可靠关联的已有动作保留原标识。来源素材由客户端直接访问其线上地址，不属于 `/v1/files` 的本地素材文件，也不进入训练备份。`source_unknown` 器械标签表示来源条件未知，不代表无需器械；自动筛选不将其视为健身房已具备。具体训练组的次数或时长由 `SetTarget` 表达，不改写已有训练快照。
+- Android 根据明确对应关系复用现有动作标识；未使用过的新动作在选择时创建文档。`source_unknown` 表示器械条件未知。是否缺少器械是本机显示偏好，只影响排序，不改写已有训练快照或业务文档。
 
-### 健身房、器械、分化和计划
+### 分化、计划与历史器械
 
-- `Gym` 保存健身房名称及备注；`Equipment` 保存所属健身房、类别、原始重量单位/含义和可选素材。器械配置不是当前现场可用的保证。
+- 旧 `Gym` 与 `Equipment` 文档及其关联照片继续参与同步、历史引用及备份。Android 不再维护场地或单台器械，新计划不要求选择场地。
 - `Program.slots` 是有序的用户分化项；分化项数量即 N，不固定推拉腿。
 - `Plan` 保存动作、目标组、器械选择及备注。计划快照不会改写已开始训练。
 - 负重读数保留原始单位与 `meaning`，不做全局换算；`load=null` 表示没有记录外部重量，不代表零重量。
@@ -101,7 +102,9 @@
 
 除 `GET /health` 外，以上所有路径均使用 `Authorization: Bearer <唯一token>`。健康数据使用专用SQLite表，不进入 `documents`、`/v1/sync` 或普通历史文档流。时间戳全部为 epoch 毫秒，`localDate` 为 UTC+8 日期；健康源秒时间只在采集边界乘以 1000。缺失字段使用 `null` 或省略，绝不将缺失写成 0。自然来源键相同且内容完全相同的重试返回 `unchanged`，不增加日期修订。
 
-`GET /v1/capabilities` 返回 `{"appVersion":"0.0.6","formatVersion":6,"backupFormatVersion":6,"healthApiVersion":1}`。客户端必须在写入前核对三个格式版本；不匹配时停止写入并要求升级配套端。
+`GET /v1/capabilities` 返回当前 `appVersion`、`formatVersion:7`、`backupFormatVersion:7`、`healthApiVersion:1`。客户端必须在写入前核对格式版本，不匹配时停止写入。
+
+`diet` 文档支持增量同步和修订冲突。`id`、UTC+8 `localDate`、毫秒 `recordedAt` 必填；`text` 与 `mediaIds` 至少一项非空，图片必须引用存在的 `media`。`caloriesKcal` 接受非负有限数或 `null`，`notes` 可空。回填只修改热量并提交读取时的 revision；仍被引用的图片不可删除。
 
 健康导入请求形如 `{"dataset":"steps","records":[{"sourceId":"...", "localDate":"2026-10-27","measuredAt":179...,"payload":{"steps":123,"distanceMeters":45.0,"caloriesKcal":2.1,"deviceId":null,"source":"cloud"}}]}`。每批只能包含一个 `HealthDataset`，来源标识在该批内唯一；服务端严格解码对应的共享 `@Serializable` payload，未知字段拒绝。`HealthImportResult` 为 `accepted`、`unchanged`、`revisionByDate`。
 
@@ -141,7 +144,7 @@
 
 相同内容的提交直接确认已有修订，不增加实际记录或重复记账（包括显式恢复请求的相同内容重试）。内容不同且版本不一致的文档不覆盖服务器；变更内容的显式恢复也遵守此冲突规则。同一批内不冲突且符合业务关联的文档仍可保存。新增和更新按关联先后处理，删除按相反顺序处理。
 
-手机在 Room 中先提交实际组及计时状态，再交给网络同步。日期弹窗的统一修改先验证全部输入，并在一个本地事务中保存变更，再复用相同同步接口；云端仍按文档返回接收或修订冲突，不承诺跨文档原子提交。断网不阻止训练及本机编辑。重新联网后上传待同步资料；有冲突时从运动记录右上角同步图标打开详情，查看两份具体内容并明确选择。同步结果仅短暂提示，详细原因、重试和采集入口按需打开；手机直接从来源网站下载公开媒体，只有成功写入设备缓存后才能离线复用。
+手机在 Room 中先提交实际组及计时状态，再交给网络同步。日期弹窗的统一修改先验证全部输入，并在一个本地事务中保存变更，再复用相同同步接口；云端仍按文档返回接收或修订冲突，不承诺跨文档原子提交。断网不阻止训练及本机编辑。重新联网后上传待同步资料；有冲突时从运动记录右上角同步图标打开详情，查看两份具体内容并明确选择。同步结果仅短暂提示，详细原因、重试和采集入口按需打开。动作缩略图和小演示内置；查看教学时手机直接从来源网站下载原片或原图，缓存后可离线复看。
 
 连接到另一套后端时使用完整备份迁移：先导出，再将 ZIP 导入目标后端，之后配置手机地址和 token。不要把更改地址当作清空服务器或自动复制另一套服务器的操作。
 
@@ -149,7 +152,7 @@
 
 ZIP 内含：
 
-`data.json` 新导出为 `{"formatVersion":6,"documents":[...],"exportedAt":epoch毫秒,"healthManifest":{...}}`，读取端兼容版本1至6。版本6必须具有健康清单；`healthManifest` 字段为 `scope`（`complete` 或 `cache`）、`coveredDates: String[]`、`datasets: HealthDataset[]`、`recordCount: Long`。健康数据不塞入 `data.json`，独立写入 `health.jsonl`，每行一个 `{"dataset":"steps","record":{"sourceId":"...","localDate":"YYYY-MM-DD","measuredAt":epoch毫秒,"payload":{...}}}`，流式读写避免把历史采样全装进内存。
+`data.json` 导出 `formatVersion:7`，读取兼容 v1–v7。v6 起必须有 `healthManifest`：`scope`（`complete` / `cache`）、`coveredDates`、`datasets` 和 `recordCount`。健康记录逐行置于 `health.jsonl`，不装入业务 JSON。饮食记录保存在 `documents`，其用户图片随素材文件恢复；不进入按日期分享包。
 
 服务器 `/v1/export` 始终导出 `scope=complete` 和全量健康资料；服务器 `/v1/import` 只接受完整范围，缓存包必须拒绝，不得用部分资料覆盖服务器。`replace=false` 对健康自然键已有的不同内容返回409并保留冲突；`replace=true` 才允许覆盖。内容相同重复导入幂等，不增加记录或日期修订。手机离线备份可设为 `scope=cache`，清单只声明本机已下载日期/数据集，不能称作完整健康备份；含完整健康资料的恢复需在线使用同一后端导入接口。
 - 完整后端备份包含业务文档、用户上传图像和全量健康资料，不包含 SmartWorkout 图片或视频；这些公开媒体由手机直接从来源网站下载并仅缓存在手机，可按需重新下载，不经过后端 `/v1/files` 文件接口。

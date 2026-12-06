@@ -57,8 +57,8 @@ class Archives(private val directory: Path, private val store: Store) {
                     writer.newLine()
                 }
             }
-            if (backup.formatVersion == 6) {
-                val manifest = requireNotNull(backup.healthManifest) { "版本6数据包缺少健康清单" }
+            if (backup.formatVersion >= 6) {
+                val manifest = requireNotNull(backup.healthManifest) { "数据包缺少健康清单" }
                 require(manifest.scope == "complete") { "服务器只接受完整健康备份；本机缓存包不能恢复到服务器" }
                 require(manifest.recordCount == 0L || Files.exists(healthFile)) { "完整健康备份缺少健康记录" }
             }
@@ -83,7 +83,7 @@ class Archives(private val directory: Path, private val store: Store) {
                     }
                 }
             }
-            val healthRows = if (backup.formatVersion == 6) healthEntries(healthFile) else null
+            val healthRows = if (backup.formatVersion >= 6) healthEntries(healthFile) else null
             val result = store.import(backup.copy(documents = prepared), replace, healthRows)
             committed = true
             return result

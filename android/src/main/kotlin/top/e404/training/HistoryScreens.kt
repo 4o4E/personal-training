@@ -69,14 +69,15 @@ private data class CalendarMonthWatermark(
     val coveredHealthDates = remember(state.health.healthStatus?.coveredDates) {
         state.health.healthStatus?.coveredDates.orEmpty().map { LocalDate.parse(it) }
     }
-    val actualDates = remember(sessions, activities, state.health.days, coveredHealthDates) {
-        sessions.map(::sessionDate) + activities.map { LocalDate.parse(it.localDate) } +
+    val dietDates = remember(state.documents[Kind.diet]) { state.records(Kind.diet).map { LocalDate.parse(it.value<DietEntry>().localDate) }.distinct() }
+    val actualDates = remember(sessions, activities, state.health.days, coveredHealthDates, dietDates) {
+        sessions.map(::sessionDate) + activities.map { LocalDate.parse(it.localDate) } + dietDates +
             state.health.days.map { LocalDate.parse(it.localDate) } + coveredHealthDates
     }
     val firstAllowed = remember(actualDates, today) {
         YearMonth.from(actualDates.minOrNull()?.coerceAtMost(today) ?: today).atDay(1)
     }
-    val lastAllowedDate = remember(today, previews) { previews.keys.maxOrNull()?.coerceAtLeast(today) ?: today }
+    val lastAllowedDate = remember(today, previews, dietDates) { maxOf(today, previews.keys.maxOrNull() ?: today, dietDates.maxOrNull() ?: today) }
     val lastAllowed = remember(lastAllowedDate) { YearMonth.from(lastAllowedDate).atEndOfMonth() }
     val firstWeek = remember(firstAllowed) { firstAllowed.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)) }
     val lastWeek = remember(lastAllowed) { lastAllowed.with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY)) }

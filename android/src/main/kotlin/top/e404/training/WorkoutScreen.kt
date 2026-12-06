@@ -126,14 +126,9 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
     }
     timer?.let { current ->
         InfoCard(if (current.type == "rest") "组间休息" else "动作计时") {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(current.displayText(now), style = MaterialTheme.typography.headlineMedium)
-                if (current.type != "rest" && current.notified && !current.alertDismissed) {
-                    TextButton(onClick = { viewModel.action { viewModel.repository.dismissTimerAlert(current) } }) { Text("停止提醒") }
-                }
-                TextButton(onClick = {
-                    if (current.type == "rest") viewModel.endRestTimer(current) else viewModel.stopTimer()
-                }) { Text(if (current.type == "rest") "结束休息" else "结束计时") }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(current.displayText(now), modifier = Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
+                TextButton(onClick = { viewModel.endRestTimer(current) }) { Text(if (current.type == "rest") "结束休息" else "结束计时") }
             }
         }
     }
@@ -160,8 +155,13 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
     var selectedExercise by rememberSaveable(session.id, stateSaver = jsonSaver(Exercise.serializer().nullable)) { mutableStateOf<Exercise?>(null) }
     var correctingItemId by rememberSaveable(session.id) { mutableStateOf<String?>(null) }
     var correctingExercise by rememberSaveable(session.id, stateSaver = jsonSaver(Exercise.serializer().nullable)) { mutableStateOf<Exercise?>(null) }
-    var correctingEquipmentId by rememberSaveable(session.id) { mutableStateOf<String?>(null) }
     var replacingItemId by rememberSaveable(session.id) { mutableStateOf<String?>(null) }
+    var targetItemId by rememberSaveable(session.id) { mutableStateOf<String?>(null) }
+    val targetMuscles = remember(session.items, session.exercises, session.skippedItems) {
+        val byId = session.exercises.associateBy { it.id }
+        session.items.filterNot { it.id in session.skippedItems }.mapNotNull { byId[it.exerciseId] }
+            .filter { it.type == "strength" }.flatMap { it.muscles + it.secondaryMuscles }.toSet()
+    }
     val expandedState = rememberSaveableStateHolder()
     var permissionRefresh by remember { mutableIntStateOf(0) }
     var showTimerPermissionDialog by remember { mutableStateOf(false) }
@@ -218,6 +218,7 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         RestTimerCard(viewModel)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item("warmup") { TrainingRecommendations("warmup", targetMuscles, session, state, viewModel) }
             items(session.items.filter { it.id !in session.skippedItems || resultsByItem[it.id].orEmpty().isNotEmpty() }, key = { it.id }) { item ->
                 val exercise = session.exercises.single { it.id == item.exerciseId }
                 val results = resultsByItem[item.id].orEmpty()
@@ -287,11 +288,22 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
                                         Icon(Icons.Default.MoreVert, contentDescription = "更多动作操作")
                                     }
                                     DropdownMenu(showItemActions, { showItemActions = false }) {
+                                        if (!skipped) DropdownMenuItem(text = { Text("修改组数与休息") }, onClick = {
+                                            showItemActions = false; targetItemId = item.id
+                                        })
+                                        if (!skipped) DropdownMenuItem(text = { Text(if (results.isEmpty()) "移除动作" else "不再安排此动作") }, onClick = {
+                                            showItemActions = false
+                                            viewModel.action { viewModel.repository.updateSession(session.id) { latest, timer ->
+                                                val keep = latest.results.any { it.itemId == item.id } || latest.sourceRecords.any { item.id in it.itemIds }
+                                                (if (keep) latest.copy(skippedItems = (latest.skippedItems + item.id).distinct())
+                                                 else latest.copy(items = latest.items.filterNot { it.id == item.id })) to timer?.takeUnless { it.itemId == item.id }
+                                            } }
+                                        })
                                         if (editActual != null) DropdownMenuItem(text = { Text("调整实际读数") }, onClick = {
                                             showItemActions = false
                                             editActual()
                                         })
-                                        DropdownMenuItem(text = { Text("订正实际动作 / 器械") }, onClick = {
+                                        DropdownMenuItem(text = { Text("订正实际动作") }, onClick = {
                                             showItemActions = false
                                             correctingItemId = item.id
                                             selectingType = exercise.type
@@ -353,6 +365,7 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
                     }
                 }
             }
+            item("stretch") { TrainingRecommendations("stretch", targetMuscles, session, state, viewModel) }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { selectingType = "strength" }) { Text("添加训练动作") }
@@ -364,6 +377,19 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
                     OutlinedButton(onClick = { finishMode = "cancel" }) { Text("取消本次训练") }
                 }
             }
+        }
+    }
+    targetItemId?.let { id ->
+        val item = session.items.single { it.id == id }
+        val exercise = session.exercises.single { it.id == item.exerciseId }
+        val index = session.items.indexOf(item)
+        PlanItemEditor(item, exercise, state, viewModel, listOf(index to "当前位置"), index,
+            { targetItemId = null }, allowMeasurementChange = exercise.type != "strength",
+            lockedThrough = session.results.filter { it.itemId == id }.maxOfOrNull { it.setIndex } ?: -1
+        ) { revised, _ ->
+            viewModel.action { viewModel.repository.updateSession(session.id) { latest, timer ->
+                latest.copy(items = latest.items.map { if (it.id == id) revised else it }) to timer
+            }; targetItemId = null }
         }
     }
     detail?.let { ExerciseDetail(it, state, viewModel.repository) { detail = null } }
@@ -386,8 +412,8 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
                 target.copy(reps = it.reps, seconds = it.seconds, load = it.load, side = it.side)
             } ?: target
             val equipment = item.equipmentId?.let { state.record(Kind.equipment, it)?.value<Equipment>() }
-            SetEditor(input, exercise, equipment, true, viewModel,
-                { editingResult = null; actualDraft = null }) { actual, _ ->
+            SetEditor(input, exercise, equipment, viewModel,
+                { editingResult = null; actualDraft = null }) { actual ->
                 if (result == null) {
                     val startsRest = willStartRestTimer(session, id, editingIndex, actual.restSeconds)
                     runTimerAction(startsRest) { viewModel.completeSet(session.id, id, editingIndex, actual) }
@@ -457,31 +483,23 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
                     if (it.type == "strength") it.muscles + it.secondaryMuscles else emptyList()
                 }
             }.toSet()
-        ExercisePicker(state, viewModel.repository, session.snapshot?.gymId, targets,
+        ExercisePicker(state, viewModel.repository, targets,
             if (correctingItemId != null) null else type,
             { selectingType = null; correctingItemId = null; replacingItemId = null }) { exercise ->
             selectingType = null
             val correctingId = correctingItemId
             val replacingId = replacingItemId
             when {
-                correctingId != null -> {
-                    val oldItem = session.items.single { it.id == correctingId }
-                    val equipment = state.records(Kind.equipment).map { it.value<Equipment>() }
-                        .filter { it.gymId == session.snapshot?.gymId && exercise.equipmentTags.firstOrNull() in it.tags }
-                    correctingExercise = exercise
-                    correctingEquipmentId = oldItem.equipmentId.takeIf { id -> equipment.any { it.id == id } }
-                }
+                correctingId != null -> correctingExercise = exercise
                 replacingId != null -> {
                     val original = session.items.single { it.id == replacingId }
-                    val remaining = original.sets.indices.count { index ->
-                        session.results.none { it.itemId == replacingId && it.setIndex == index }
-                    }
+                    val fullCount = original.sets.size + original.nextTimePrefix.size
                     selectedExercise = exercise
-                    pendingItem = newPlanItem(exercise, session.snapshot?.gymId, state, remaining)
+                    pendingItem = newPlanItem(exercise, state, fullCount)
                 }
                 else -> {
                     selectedExercise = exercise
-                    pendingItem = newPlanItem(exercise, session.snapshot?.gymId, state)
+                    pendingItem = newPlanItem(exercise, state)
                 }
             }
         }
@@ -489,26 +507,14 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
     correctingItemId?.let { itemId ->
         val exercise = correctingExercise
         if (exercise != null) {
-            val equipment = state.records(Kind.equipment).map { it.value<Equipment>() }
-                .filter { it.gymId == session.snapshot?.gymId && exercise.equipmentTags.firstOrNull() in it.tags }
-            val equipmentChoices = listOf(null to "不指定器械") + equipment.map { it.id to it.name }
-            if (SOURCE_UNKNOWN_EQUIPMENT_TAG !in exercise.equipmentTags) {
-                FormDialog("订正实际动作", {
-                    correctingExercise = null; correctingItemId = null
-                }, {
-                    viewModel.correctSessionExercise(session.id, itemId, exercise, correctingEquipmentId)
-                    correctingExercise = null; correctingItemId = null
-                }) {
-                    Text("只更正本次实际动作与器械；完成组读数、组数、时间和开始时计划保持不变。", style = MaterialTheme.typography.bodySmall)
-                    if (exercise.equipmentTags.isNotEmpty()) Choice("实际器械", correctingEquipmentId, equipmentChoices, { correctingEquipmentId = it })
-                }
-            } else FormDialog("订正实际动作", {
+            FormDialog("订正实际动作", {
                 correctingExercise = null; correctingItemId = null
             }, {
-                viewModel.correctSessionExercise(session.id, itemId, exercise, null)
+                val old = session.items.single { it.id == itemId }
+                viewModel.correctSessionExercise(session.id, itemId, exercise, old.equipmentId.takeIf { old.exerciseId == exercise.id })
                 correctingExercise = null; correctingItemId = null
             }) {
-                Text("器械条件未知；本次记录不关联具体器械。", style = MaterialTheme.typography.bodySmall)
+                Text("保留已完成组的读数和时间，不修改开始时计划。")
             }
         }
     }
@@ -517,15 +523,15 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
         val replacingId = replacingItemId
         val originalPosition = replacingId?.let { id -> session.items.indexOfFirst { it.id == id } }
         val positions = if (originalPosition != null) listOf(
-            originalPosition to "原动作位置，仅替换未完成部分"
+            originalPosition to "设置下次完整目标；今天只接替未完成部分"
         ) else (0..session.items.size).map { position ->
             position to if (position == 0) "放在最前面" else "放在 ${session.exercises.single { it.id == session.items[position - 1].exerciseId }.name} 之后"
         }
-        PlanItemEditor(item, exercise, session.snapshot?.gymId, state, viewModel, positions,
+        PlanItemEditor(item, exercise, state, viewModel, positions,
             originalPosition ?: session.items.size, {
                 pendingItem = null; selectedExercise = null; replacingItemId = null
             },
-            allowMeasurementChange = exercise.id.startsWith("smartworkout_")
+            allowMeasurementChange = true
         ) { revised, position ->
             if (replacingId != null) viewModel.replaceSessionExercise(session.id, replacingId, revised, exercise) { savedId ->
                 selectedItemId = savedId
@@ -536,6 +542,38 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
             replacingItemId = null
         }
     }
+}
+
+@Composable private fun TrainingRecommendations(type: String, muscles: Set<String>, session: Session, state: AppData, vm: TrainingViewModel) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<Exercise?>(null) }
+    val title = if (type == "warmup") "开始前准备活动推荐" else "练后拉伸推荐"
+    Column {
+        TextButton({ open = !open }) { Text(if (open) "$title · 收起" else title) }
+        if (open) {
+            val all = exerciseLibrary(state, vm.repository, type)
+            val settings by (LocalContext.current.applicationContext as TrainingApplication).preferences.data.collectAsStateWithLifecycle()
+            val sources = remember(all, muscles, settings.missingEquipment) {
+                all?.mapNotNull { choice ->
+                    val score = choice.exercise.muscles.count(muscles::contains) * 2 + choice.exercise.secondaryMuscles.count(muscles::contains)
+                    if (score > 0) choice to score else null
+                }?.sortedWith(compareBy<Pair<ExerciseChoice, Int>> { it.first.exercise.equipmentTags.any(settings.missingEquipment::contains) }
+                    .thenByDescending { it.second }.thenBy { it.first.exercise.name })
+            }
+            if (sources?.isEmpty() == true) Text("没有与当前力量动作部位匹配的推荐")
+            sources.orEmpty().forEach { (choice) ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ preview = choice.exercise }, Modifier.weight(1f)) { Text(choice.exercise.name) }
+                    TextButton({ vm.action {
+                        val exercise = vm.repository.selectExercise(choice)
+                        vm.addSessionExercise(session.id, newPlanItem(exercise, state), exercise,
+                            if (type == "warmup") 0 else session.items.size)
+                    } }) { Text("加入训练") }
+                }
+            }
+        }
+    }
+    preview?.let { ExerciseDetail(it, state, vm.repository) { preview = null } }
 }
 
 private data class WorkoutSegmentDraft(val reps: String, val load: String, val unit: String)
@@ -641,21 +679,8 @@ private data class WorkoutSegmentDraft(val reps: String, val load: String, val u
             load = load, restSeconds = planned.restSeconds
         )
     }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val imageWidth = (maxWidth - 200.dp).coerceIn(64.dp, 112.dp)
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            image(Modifier.width(imageWidth).height(106.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val field = Modifier.width(128.dp)
-                WorkoutWeightRocker(
-                    amount, { amount = it }, unit,
-                    step = choices.weightSteps[weightStepKey(exercise.id, item.equipmentId, unit)] ?: 1.0,
-                    onUnitClick = { unit = if (unit == "kg") "lb" else "kg" }
-                )
-                WorkoutRockerInput(measurementText, { measurementText = it }, if (timed) "秒" else "次", field)
-            }
-        }
-    }
+    WorkoutTargetInputs(amount, { amount = it }, unit, choices.weightSteps[weightStepKey(exercise.id, item.equipmentId, unit)] ?: 1.0,
+        { unit = if (unit == "kg") "lb" else "kg" }, measurementText, { measurementText = it }, timed, image)
     if (item.notes.isNotBlank()) Text(item.notes, style = MaterialTheme.typography.bodySmall)
     WorkoutSetProgress(completed, targetCount)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

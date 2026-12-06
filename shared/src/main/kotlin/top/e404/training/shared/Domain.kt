@@ -6,8 +6,12 @@ import java.time.LocalDate
 
 val wireJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 
-enum class Kind { muscle, media, exercise, gym, equipment, program, plan, session, arrangement, activity }
+enum class Kind { muscle, media, exercise, gym, equipment, program, plan, session, arrangement, activity, diet }
+const val BUSINESS_FORMAT = 7
+val exerciseTypes = setOf("strength", "stretch", "warmup")
 const val SOURCE_UNKNOWN_EQUIPMENT_TAG = "source_unknown"
+val photoExtensions = mapOf("image/jpeg" to "jpg", "image/png" to "png", "image/webp" to "webp", "image/gif" to "gif",
+    "image/heic" to "heic", "image/heif" to "heif", "image/avif" to "avif", "image/bmp" to "bmp")
 
 @Serializable data class Muscle(val id: String, val name: String, val mapKeys: List<String> = emptyList())
 @Serializable data class Media(val id: String, val name: String, val fileName: String, val mimeType: String, val source: String = "", val sourceUrl: String = "")
@@ -25,7 +29,8 @@ const val SOURCE_UNKNOWN_EQUIPMENT_TAG = "source_unknown"
     val unit: String = "kg", val meaning: String = "total", val mediaId: String? = null,
     val instructions: String = "", val notes: String = ""
 )
-@Serializable data class SplitSlot(val id: String, val name: String, val muscles: List<String>)
+@Serializable data class SlotStart(val items: List<PlanItem>, val gymId: String? = null, val savedDate: String? = null, val savedAt: Long? = null, val notes: String = "")
+@Serializable data class SplitSlot(val id: String, val name: String, val muscles: List<String>, val start: SlotStart? = null)
 @Serializable data class Program(val id: String, val name: String, val slots: List<SplitSlot>)
 @Serializable data class Load(val value: Double, val unit: String = "kg", val meaning: String = "total", val mode: String = "external")
 @Serializable data class SetTarget(
@@ -40,7 +45,9 @@ fun targetMeasurement(target: SetTarget?, fallback: String): String = when {
 }
 @Serializable data class PlanItem(
     val id: String, val exerciseId: String, val equipmentId: String? = null,
-    val sets: List<SetTarget>, val notes: String = ""
+    val sets: List<SetTarget>, val notes: String = "",
+    // 换练前已由旧动作占用的组：今天不再执行，下次同项训练恢复完整目标。
+    val nextTimePrefix: List<SetTarget> = emptyList()
 )
 @Serializable data class Plan(
     val id: String, val name: String, val programId: String? = null, val slotId: String? = null,
@@ -112,7 +119,7 @@ fun sessionTrainingLabels(session: Session): List<String> {
 )
 class ImportConflict(message: String) : IllegalArgumentException(message)
 @Serializable data class Backup(
-    val formatVersion: Int = 6,
+    val formatVersion: Int = BUSINESS_FORMAT,
     val documents: List<Document>,
     val exportedAt: Long,
     val healthManifest: HealthBackupManifest? = null
@@ -129,12 +136,16 @@ class ImportConflict(message: String) : IllegalArgumentException(message)
     val notes: String = "", val sourceId: String? = null,
     val startedAt: Long? = null, val endedAt: Long? = null
 )
+@Serializable data class DietEntry(
+    val id: String, val localDate: String, val recordedAt: Long, val text: String = "",
+    val mediaIds: List<String> = emptyList(), val caloriesKcal: Double? = null, val notes: String = ""
+)
 /** 旧自动投影同时使用专用ID和小米来源；明确导入的用户活动可共享来源，不能仅按来源过滤。 */
 fun ActivityRecord.isXiaomiAutoProjection(): Boolean =
     id.startsWith("xiaomi-") && sourceId?.startsWith("misports:activities:") == true
 @Serializable data class HistorySummary(
     val sessions: List<Session>, val strengthSets: Int, val stretchSets: Int,
-    val strengthSetsByMuscle: Map<String, Int>, val activities: List<ActivityRecord> = emptyList()
+    val strengthSetsByMuscle: Map<String, Int>, val activities: List<ActivityRecord> = emptyList(), val warmupSets: Int = 0
 )
 
 inline fun <reified T> Document.value(): T = wireJson.decodeFromJsonElement(data)
@@ -522,19 +533,21 @@ fun validateDocument(
     if (doc.deleted) {
         fun plans() = list(Kind.plan).map { it.value<Plan>() }
         val arrangements = list(Kind.arrangement).filterNot { it.deleted }.map { it.value<Arrangement>() }
+        val starts = list(Kind.program).flatMap { it.value<Program>().slots.mapNotNull(SplitSlot::start) }
         val inUse = when (doc.kind) {
-            Kind.gym -> list(Kind.equipment).any { it.value<Equipment>().gymId == doc.id } || plans().any { it.gymId == doc.id }
-            Kind.equipment -> plans().any { p -> p.items.any { it.equipmentId == doc.id } }
+            Kind.gym -> list(Kind.equipment).any { it.value<Equipment>().gymId == doc.id } || plans().any { it.gymId == doc.id } || starts.any { it.gymId == doc.id }
+            Kind.equipment -> (plans().asSequence().map { it.items } + starts.asSequence().map { it.items }).any { items -> items.any { it.equipmentId == doc.id } }
             Kind.program -> plans().any { it.programId == doc.id } || arrangements.any { it.programId == doc.id || doc.id in it.selectedPlans || doc.id in it.nextOverrides }
-            Kind.exercise -> plans().any { p -> p.items.any { it.exerciseId == doc.id } }
+            Kind.exercise -> (plans().asSequence().map { it.items } + starts.asSequence().map { it.items }).any { items -> items.any { it.exerciseId == doc.id } }
             Kind.media -> list(Kind.exercise).any { doc.id in it.value<Exercise>().mediaIds } ||
+                list(Kind.diet).any { doc.id in it.value<DietEntry>().mediaIds } ||
                 list(Kind.equipment).any { it.value<Equipment>().mediaId == doc.id } ||
                 list(Kind.session).any { s -> s.value<Session>().exercises.any { doc.id in it.mediaIds } }
             Kind.muscle -> list(Kind.exercise).any { e -> e.value<Exercise>().let { doc.id in it.muscles || doc.id in it.secondaryMuscles } } ||
                 list(Kind.program).any { p -> p.value<Program>().slots.any { doc.id in it.muscles } } ||
                 list(Kind.session).any { s -> s.value<Session>().exercises.any { doc.id in it.muscles || doc.id in it.secondaryMuscles } }
             Kind.plan -> arrangements.any { arrangement -> arrangement.selectedPlans.values.any { doc.id in it.values } }
-            Kind.session, Kind.arrangement, Kind.activity -> false
+            Kind.session, Kind.arrangement, Kind.activity, Kind.diet -> false
         }
         require(!inUse) { "该资料仍被计划、器械、安排或训练记录使用，请先解除关联" }
         return
@@ -544,11 +557,11 @@ fun validateDocument(
         Kind.muscle -> doc.value<Muscle>().also { require(it.name.isNotBlank()) { "请填写部位名称" } }.id
         Kind.media -> doc.value<Media>().also {
             require(it.name.isNotBlank() && validId(it.fileName)) { "素材名称或文件名不正确" }
-            require(it.mimeType in setOf("image/webp", "image/png", "image/jpeg", "image/gif", "image/svg+xml")) { "不支持该素材格式" }
+            require(it.mimeType in photoExtensions || it.mimeType == "image/svg+xml") { "不支持该素材格式" }
         }.id
         Kind.exercise -> doc.value<Exercise>().also {
             require(it.name.isNotBlank()) { "动作需要名称" }
-            require(it.type in setOf("strength", "stretch")) { "动作类型不正确" }
+            require(it.type in exerciseTypes) { "动作类型不正确" }
             require(it.measurement in setOf("reps", "seconds")) { "动作计量方式不正确" }
             require(it.muscles.isNotEmpty()) { "动作需要训练部位" }
             (it.muscles + it.secondaryMuscles).forEach { id -> ref(Kind.muscle, id) }
@@ -588,6 +601,17 @@ fun validateDocument(
             it.slots.forEach { s ->
                 require(validId(s.id) && s.name.isNotBlank() && s.muscles.isNotEmpty()) { "分化项需要名称和训练部位" }
                 s.muscles.forEach { id -> ref(Kind.muscle, id) }
+                s.start?.let { start ->
+                    start.savedDate?.let(LocalDate::parse)
+                    start.gymId?.let { id -> ref(Kind.gym, id) }
+                    require(start.items.distinctBy { it.id }.size == start.items.size) { "分化项动作标识重复" }
+                    start.items.forEach { item ->
+                        ref(Kind.exercise, item.exerciseId)
+                        item.equipmentId?.let { id -> ref(Kind.equipment, id) }
+                        require(item.sets.isNotEmpty()) { "动作至少需要一组目标" }
+                        item.sets.forEach(::checkTarget)
+                    }
+                }
             }
             val slotIds = it.slots.map { slot -> slot.id }.toSet()
             require(list(Kind.plan).none { plan -> plan.value<Plan>().let { p -> p.programId == it.id && p.slotId !in slotIds } }) { "被计划使用的训练项不能移除，请先调整相关计划" }
@@ -606,6 +630,17 @@ fun validateDocument(
                 require(p.sets.isNotEmpty()) { "计划动作至少需要一组" }
                 p.sets.forEach(::checkTarget)
                 p.equipmentId?.let { id -> ref(Kind.equipment, id) }
+            }
+        }.id
+        Kind.diet -> doc.value<DietEntry>().also { entry ->
+            require(entry.localDate == java.time.Instant.ofEpochMilli(entry.recordedAt).atOffset(java.time.ZoneOffset.ofHours(8)).toLocalDate().toString()) { "饮食日期与记录时间不一致" }
+            require(entry.text.isNotBlank() || entry.mediaIds.isNotEmpty()) { "请填写饮食说明或添加照片" }
+            require(entry.caloriesKcal == null || entry.caloriesKcal.isFinite() && entry.caloriesKcal >= 0) { "热量必须是非负有限数值" }
+            require(entry.mediaIds.distinct().size == entry.mediaIds.size) { "饮食照片不能重复" }
+            entry.mediaIds.forEach { id ->
+                ref(Kind.media, id)
+                val media = lookup(Kind.media, id)!!.value<Media>()
+                require(media.mimeType.startsWith("image/") && media.sourceUrl.isEmpty()) { "请选择已保存的饮食照片" }
             }
         }.id
         Kind.activity -> doc.value<ActivityRecord>().also { activity ->
@@ -670,7 +705,7 @@ fun validateDocument(
             require(session.items.map { it.id }.distinct().size == session.items.size) { "实际训练动作标识不能重复" }
             require(session.items.all { p -> session.exercises.any { it.id == p.exerciseId } }) { "实际训练缺少对应动作说明" }
             require(session.skippedItems.all { id -> session.items.any { it.id == id } }) { "跳过的动作不存在" }
-            session.items.forEach { it.sets.forEach(::checkTarget) }
+            session.items.forEach { it.sets.forEach(::checkTarget); it.nextTimePrefix.forEach(::checkTarget) }
             session.results.forEach { result ->
                 val item = session.items.singleOrNull { it.id == result.itemId }
                 val source = session.sourceRecords.firstOrNull { result.itemId in it.itemIds }
@@ -719,11 +754,8 @@ fun validateDocument(
                         require(old.results.none { it.itemId == oldItem.id }) {
                             "已有实际组关联的动作不能删除"
                         }
-                    } else {
-                        require(nextItem.sets.size >= oldItem.sets.size &&
-                            nextItem.sets.take(oldItem.sets.size) == oldItem.sets) {
-                            "已有动作目标不能改写；仅可在末尾追加目标"
-                        }
+                    } else if (oldItem.id !in replacedItemIds && (oldItem.id in old.skippedItems || old.status != "active" && session.status != "active")) {
+                        require(nextItem.sets.take(oldItem.sets.size) == oldItem.sets) { "已结束或被替换的训练目标不能改写" }
                     }
                 }
                 val oldResultKeys = old.results.mapTo(hashSetOf()) { it.itemId to it.setIndex }
@@ -747,44 +779,23 @@ fun validateDocument(
     require(entityId == doc.id) { "资料标识与内容不一致" }
 }
 
-/** 器械是否仍然可用是训练开始时的条件，不让器械类别变动破坏计划的保存和备份恢复。 */
-fun validatePlanEquipment(plan: Plan, equipment: List<Equipment>, lookup: (Kind, String) -> Document?) {
-    plan.items.forEach { item ->
-        val exercise = lookup(Kind.exercise, item.exerciseId)!!.value<Exercise>()
-        val equipmentUnknown = SOURCE_UNKNOWN_EQUIPMENT_TAG in exercise.equipmentTags
-        if (equipmentUnknown) {
-            require(item.equipmentId == null) { "${exercise.name}：器械条件未知，不能关联具体器械" }
-        } else {
-            require(exerciseAvailable(exercise, plan.gymId, equipment)) { "${exercise.name}：健身房缺少所需器械，请调整计划或器械记录" }
-            item.equipmentId?.let { id ->
-                val selected = lookup(Kind.equipment, id)!!.value<Equipment>()
-                require(selected.gymId == plan.gymId) { "${exercise.name}：器械不在计划健身房，请重新选择" }
-                require(exercise.equipmentTags.isEmpty() || exercise.equipmentTags.first() in selected.tags) { "${exercise.name}：所选器械不符合动作条件，请重新选择" }
-            }
-        }
-    }
-}
-
-/** 未知器械条件不代表无需器械或当前健身房具备相应设备。 */
-fun exerciseAvailable(exercise: Exercise, gymId: String?, equipment: List<Equipment>): Boolean =
-    SOURCE_UNKNOWN_EQUIPMENT_TAG !in exercise.equipmentTags &&
-        (gymId == null || exercise.equipmentTags.isEmpty() ||
-            exercise.equipmentTags.all { tag -> equipment.any { it.gymId == gymId && tag in it.tags } })
-
-fun recommendExercises(exercises: List<Exercise>, muscles: Set<String>, gymId: String?, equipment: List<Equipment>, type: String): List<Exercise> =
-    exercises.filter {
-        it.type == type && (it.muscles.any(muscles::contains) || type == "stretch" && it.secondaryMuscles.any(muscles::contains)) &&
-            exerciseAvailable(it, gymId, equipment)
-    }
+fun recommendExercises(exercises: List<Exercise>, muscles: Set<String>, type: String): List<Exercise> =
+    exercises.filter { it.type == type && (it.muscles.any(muscles::contains) || type != "strength" && it.secondaryMuscles.any(muscles::contains)) }
         .sortedWith(compareByDescending<Exercise> { ex -> ex.muscles.count(muscles::contains) }.thenBy { it.name })
 
-/** Any real group advances the next training slot, regardless of manual session completion. */
+fun Session.strengthItemIds(): Set<String> {
+    val strength = exercises.filter { it.type == "strength" }.mapTo(hashSetOf()) { it.id }
+    return items.filter { it.exerciseId in strength }.mapTo(hashSetOf()) { it.id }
+}
+
+/** Only actual strength sets advance rotation; warmup and stretch are independent records. */
 fun nextSlot(program: Program, sessions: List<Session>, override: ArrangementOverride? = null): SplitSlot {
     data class Candidate(val date: LocalDate, val time: Long, val id: String, val slotIndex: Int, val overrideId: String?)
     val candidates = mutableListOf<Candidate>()
     for (session in sessions) {
         if (session.results.isEmpty()) continue
-        val completedItems = session.results.mapTo(hashSetOf()) { it.itemId }
+        val strength = session.strengthItemIds()
+        val completedItems = session.results.mapNotNullTo(hashSetOf()) { it.itemId.takeIf(strength::contains) }
         val representedItems = session.sourceRecords.flatMapTo(hashSetOf()) { it.itemIds }
         val nativeItems = session.items.map { it.id }.filterNot { it in representedItems }
         val sources = session.sourceRecords + if (nativeItems.isNotEmpty()) listOf(
@@ -850,15 +861,16 @@ fun summarizeHistory(sessions: List<Session>, activities: List<ActivityRecord> =
     val counts = linkedMapOf<String, Int>()
     var strengthSets = 0
     var stretchSets = 0
+    var warmupSets = 0
     ordered.forEach { session -> session.results.forEach { result ->
         val item = session.items.single { it.id == result.itemId }
         val exercise = session.exercises.single { it.id == item.exerciseId }
-        if (exercise.type == "stretch") stretchSets++ else {
+        if (exercise.type == "warmup") warmupSets++ else if (exercise.type == "stretch") stretchSets++ else {
             strengthSets++
             exercise.muscles.forEach { muscle -> counts[muscle] = (counts[muscle] ?: 0) + 1 }
         }
     } }
-    return HistorySummary(ordered, strengthSets, stretchSets, counts, activities.sortedWith(compareByDescending<ActivityRecord> { it.localDate }.thenBy { it.id }))
+    return HistorySummary(ordered, strengthSets, stretchSets, counts, activities.sortedWith(compareByDescending<ActivityRecord> { it.localDate }.thenBy { it.id }), warmupSets)
 }
 
 fun loadText(load: Load?): String = if (load == null) "未记录外部负重" else {

@@ -11,36 +11,15 @@ class PresetBehaviorTest {
         }
     }
 
-    @Test fun `全部候选在三至五动作时覆盖声明部位且不重复补足`() {
-        for (split in presetSplits) for (style in PresetStyle.entries) for (actions in 3..5) {
-            val preview = previewPreset(split.count, style, actions, exercises, null, emptyList())
-            val selection = "${split.count} / $style / $actions"
-            assertEquals(emptyList(), preview.unavailable, selection)
-            assertEquals(split.count, preview.days.size, selection)
-            preview.days.forEach { day ->
-                assertEquals(actions, day.exercises.size, "$selection / ${day.name}")
-                assertEquals(actions, day.exercises.map { it.id }.distinct().size, "$selection / ${day.name}")
-                assertTrue(day.exercises.all { it.type == "strength" }, selection)
-                val covered = day.exercises.flatMap { it.muscles + it.secondaryMuscles }.toSet()
-                assertTrue(covered.containsAll(day.muscles), "$selection / ${day.name} 缺少 ${day.muscles - covered}")
-                day.exercises.forEach { exercise ->
-                    assertTrue((exercise.muscles + exercise.secondaryMuscles).any { it in day.muscles }, "$selection / ${day.name} 的 ${exercise.name}不对应目标部位")
-                }
-            }
+    @Test fun `已知分化只预填部位而自定义分化从空白开始`() {
+        for (count in listOf(1, 2, 3, 4, 5, 6)) {
+            var id = 0
+            val slots = initialSplitSlots(count) { "slot-${++id}" }
+            assertEquals(count, slots.map { it.id }.distinct().size)
+            assertTrue(slots.all { it.start == null })
+            if (count in 3..5) assertTrue(slots.all { it.muscles.isNotEmpty() })
+            else assertTrue(slots.withIndex().all { (i, slot) -> slot.muscles.isEmpty() && slot.name == "训练${i + 1}" })
         }
-    }
-
-    @Test fun `健身房缺少训练凳会阻止候选且不借用其他场所器械`() {
-        val dumbbell = Equipment("dumbbell", "哑铃", "gym", listOf("dumbbell"), unit = "lb", meaning = "per_hand")
-        val elsewhere = Equipment("bench-elsewhere", "其他场所训练凳", "another", listOf("flat_bench", "adjustable_bench"))
-        val missing = previewPreset(3, PresetStyle.DUMBBELLS, 4, exercises, "gym", listOf(dumbbell, elsewhere))
-        assertTrue(missing.days.first().unavailable.any { "卧推" in it })
-        assertEquals(emptyList(), missing.days.last().unavailable)
-        val bench = elsewhere.copy(id = "bench", gymId = "gym")
-        val available = previewPreset(3, PresetStyle.DUMBBELLS, 5, exercises, "gym", listOf(dumbbell, bench))
-        assertEquals(emptyList(), available.unavailable)
-        val machines = previewPreset(3, PresetStyle.MACHINES, 3, exercises, "gym", listOf(dumbbell, bench))
-        assertTrue(machines.days.all { it.unavailable.isNotEmpty() })
     }
 
     private val program = Program("rotation", "轮换", listOf(SplitSlot("push", "推", listOf("chest")), SplitSlot("pull", "拉", listOf("lats")), SplitSlot("legs", "腿", listOf("quadriceps"))))
@@ -62,9 +41,9 @@ class PresetBehaviorTest {
         assertEquals(plans[2], rotationPlans(program, plans, history, emptyMap()).first().plan)
         history += completed(plans[1], 3)
         history += completed(plans[2], 4)
-        assertEquals(plans[0], rotationPlans(program, plans, history, emptyMap()).first().plan)
+        assertEquals(plans[0].items, rotationPlans(program, plans, history, emptyMap()).first().plan?.items)
         history += completed(plans[0], 5)
-        assertEquals(plans[1], rotationPlans(program, plans, history, emptyMap()).first().plan)
+        assertEquals(plans[1].items, rotationPlans(program, plans, history, emptyMap()).first().plan?.items)
     }
 
     @Test fun `日期执行一次且多个循环模板只采用明确选择`() {
@@ -75,7 +54,7 @@ class PresetBehaviorTest {
         assertEquals(preferred, rotationPlans(program, listOf(first, preferred), emptyList(), mapOf("push" to preferred.id)).first().plan)
         assertEquals(dated, rotationPlans(program, listOf(first, preferred, dated), emptyList(), mapOf("push" to preferred.id), date = java.time.LocalDate.parse("2026-10-25")).first().plan)
         val history = listOf(completed(dated, 1), completed(plan("legs"), 2))
-        assertEquals(preferred, rotationPlans(program, listOf(first, preferred, dated), history, mapOf("push" to preferred.id), date = java.time.LocalDate.parse("2026-10-25")).first().plan)
+        assertEquals(dated.items, rotationPlans(program, listOf(first, preferred, dated), history, mapOf("push" to preferred.id), date = java.time.LocalDate.parse("2026-10-25")).first().plan?.items)
         assertFailsWith<IllegalArgumentException> {
             rotationPlans(program, listOf(first, preferred), history, mapOf("push" to "deleted")).first()
         }

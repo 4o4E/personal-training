@@ -49,6 +49,14 @@ class SmartWorkoutCatalog private constructor(
         exerciseId to key.substringBefore(':')
     }
     fun list(): List<SmartWorkoutExerciseEntry> = entries
+    fun recommend(type: String, muscles: Set<String>): List<SmartWorkoutExerciseEntry> {
+        val category = type.uppercase()
+        return entries.asSequence().filter { category in it.categories }
+            .map { entry -> val mapping = selections.getValue(entry.sourceId)
+                entry to (mapping.muscles.count(muscles::contains) * 2 + mapping.secondaryMuscles.count(muscles::contains)) }
+            .filter { it.second > 0 }.sortedWith(compareByDescending<Pair<SmartWorkoutExerciseEntry, Int>> { it.second }.thenBy { it.first.name })
+            .map { it.first }.toList()
+    }
 
     fun guide(sourceId: String): SmartWorkoutGuide? = sourceGuides[sourceId]
 
@@ -58,16 +66,21 @@ class SmartWorkoutCatalog private constructor(
         val sourceId = sourceIdByExerciseId[exerciseId] ?: when {
             exerciseId.endsWith("_strength") -> exerciseId.removeSuffix("_strength")
             exerciseId.endsWith("_stretch") -> exerciseId.removeSuffix("_stretch")
+            exerciseId.endsWith("_warmup") -> exerciseId.removeSuffix("_warmup")
             else -> null
         }
         return sourceId?.takeIf(bySourceId::containsKey)?.let(sourceGuides::get)
     }
-    fun exerciseDocument(sourceId: String, type: String): Document? {
-        require(type == "strength" || type == "stretch") { "动作类型必须来自当前 strength/stretch 添加上下文" }
+    fun exerciseDocument(sourceId: String, type: String): Document? =
+        exercise(sourceId, type)?.let { document(Kind.exercise, it.id, it) }
+
+    fun exercise(sourceId: String, type: String): Exercise? {
+        require(type in exerciseTypes) { "动作类型不正确" }
         val entry = bySourceId[sourceId] ?: return null
+        require(type != "warmup" || "WARMUP" in entry.categories) { "该来源动作不属于准备活动" }
         val selection = requireNotNull(selections[sourceId]) { "动作目录缺少选择映射：$sourceId" }
         val exerciseId = "${sourceId}_$type"
-        val exercise = Exercise(
+        return Exercise(
             id = exerciseId,
             name = entry.name,
             type = type,
@@ -81,7 +94,6 @@ class SmartWorkoutCatalog private constructor(
             notes = "",
             loadMode = selection.loadMode,
         )
-        return document(Kind.exercise, exerciseId, exercise)
     }
 
     companion object {
@@ -121,7 +133,7 @@ class SmartWorkoutCatalog private constructor(
                     require(parts.size == 2) { "smartworkout-associations.json键格式错误：$key" }
                     parts[0] to parts[1]
                 }
-                require(sourceId in selections && type in setOf("strength", "stretch") && validId(exerciseId)) {
+                require(sourceId in selections && type in exerciseTypes && validId(exerciseId)) {
                     "smartworkout-associations.json含无效关联：$key"
                 }
             }

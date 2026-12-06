@@ -38,9 +38,9 @@ import android.content.pm.PackageManager
             0 -> {
                 Text("按照列表训练，完成一组后进入组间休息", style = MaterialTheme.typography.headlineSmall)
                 InfoCard("开始训练") { Text("进入当日训练页面即可逐组记录。完成一组后按该组要求计时休息；实际训练和拉伸分别统计。") }
-                InfoCard("调整计划") { Text("先从三、四、五分化中选择整轮候选，再按日替换动作、修改组数及加入对应拉伸。健身房和器械登记不是必填。") }
+                InfoCard("饮食热量") { Text("按日期记录文字、照片和已知热量。") }
                 InfoCard("运动记录") { Text("查看实际完成的组、原始 kg/lb 读数和训练反馈；计划组不会自动算作完成组。") }
-                Text("左上角菜单包含设置、可选健身房和本教程。动作与拉伸教学就在选择动作、计划预览及训练过程中。")
+                Text("在分化设置中选好每项训练的部位和动作。缺少的器械可以在选动作时标记，相关动作会排在最后。")
             }
             1 -> {
                 Text("连接自己的后端", style = MaterialTheme.typography.headlineSmall)
@@ -60,14 +60,12 @@ import android.content.pm.PackageManager
                 TextButton(onClick = { step = 2 }) { Text(if (connection.token.isBlank()) "稍后连接" else "保留现有连接并继续") }
             }
             2 -> {
-                Text("整轮先选一套，再按日调整", style = MaterialTheme.typography.headlineSmall)
-                Text("三、四、五分化分别是一轮三、四、五次训练，不等于固定每周频率。完成一次才推进下一项，休息和取消不会跳过部位。")
-                Text("每套候选会列出动作顺序、主要和辅助部位、器械条件。动作数量与组数的区别以实际训练量说明，不按效果排名。")
-                Text("预览确认后才保存整轮计划；可在预览时选择对应拉伸，也可之后调整单日，不影响其他训练项或已经开始的训练。")
+                Text("选择初始分化动作", style = MaterialTheme.typography.headlineSmall)
+                Text("首次配置推、拉、腿时，每项至少选择一个力量动作。下次练同一项时，完成组沿用实绩，未完成组沿用计划。")
             }
             3 -> {
-                Text("休息结束，发送普通通知", style = MaterialTheme.typography.headlineSmall)
-                Text("应用到时唤醒自身并发布通知，不调用系统闹钟响铃。通知声音和振动遵循系统及该通知渠道的设置。")
+                Text("训练计时通知", style = MaterialTheme.typography.headlineSmall)
+                Text("倒计时开始后即可从同一条通知结束计时，到时原地更新并按设置提醒。")
                 if (Build.VERSION.SDK_INT < 33) {
                     Text("通知权限：此 Android 版本无需单独运行时授权（已具备）。")
                     Text(if (notificationsReady) "通知显示：已具备。" else "通知显示：系统通知或提醒渠道未开启；到时可能看不到应用通知。")
@@ -96,7 +94,7 @@ import android.content.pm.PackageManager
                 }) { Text("打开应用后台与电池设置") }
                 Text("不必现在授权，也可跳过并离线训练；以后可在菜单 → 设置中查看或修改权限。")
                 Text("深浅外观默认跟随系统，也可以从设置固定为浅色或深色。连接配置、教程和外观都可以以后修改。")
-                Button(onClick = { onFinish(true) }, modifier = Modifier.fillMaxWidth()) { Text("完成教程，选择训练方案") }
+                Button(onClick = { onFinish(true) }, modifier = Modifier.fillMaxWidth()) { Text("配置分化动作") }
                 TextButton(onClick = { onFinish(false) }) { Text("完成教程，进入应用") }
             }
         }

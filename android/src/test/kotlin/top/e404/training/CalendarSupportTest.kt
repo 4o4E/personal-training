@@ -12,6 +12,7 @@ import top.e404.training.shared.Session
 import top.e404.training.shared.SetResult
 import top.e404.training.shared.SetTarget
 import top.e404.training.shared.SplitSlot
+import top.e404.training.shared.Exercise
 
 class CalendarSupportTest {
     private val program = Program(
@@ -32,7 +33,7 @@ class CalendarSupportTest {
     private fun actualSession(date: LocalDate, slotId: String): Session {
         val plan = plans.single { it.slotId == slotId }
         return Session(
-            "session-$date", "实际训练", plan, emptyList(), null,
+            "session-$date", "实际训练", plan, listOf(Exercise("exercise", "测试动作", muscles = listOf("chest"), instructions = emptyList())), null,
             status = "active",
             results = listOf(SetResult(plan.items.single().id, 0, reps = 10)),
             localDate = date.toString()

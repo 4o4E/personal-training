@@ -96,10 +96,10 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
 
     /** A backup is validated completely before any document is committed. */
     @Synchronized fun import(backup: Backup, replace: Boolean, healthEntries: Sequence<HealthBackupEntry>? = null): List<Document> {
-        require(backup.formatVersion in 1..6) { "不支持此数据包版本" }
+        require(backup.formatVersion in 1..BUSINESS_FORMAT) { "不支持此数据包版本" }
         val manifest = backup.healthManifest
-        if (backup.formatVersion == 6) {
-            requireNotNull(manifest) { "版本6数据包缺少健康清单" }
+        if (backup.formatVersion >= 6) {
+            requireNotNull(manifest) { "数据包缺少健康清单" }
             require(manifest.scope == "complete") { "服务器只能恢复完整健康备份" }
             require(manifest.recordCount == 0L || healthEntries != null) { "完整健康备份缺少健康记录流" }
         } else require(healthEntries == null) { "旧版本数据包不能包含健康记录" }
@@ -171,6 +171,11 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
     ) {
         writeBackup(backup(), output, openMedia, health.allRecords(), isOptionalMedia)
     }
+    @Synchronized fun basalAt(date: java.time.LocalDate): BasalMeasurement = connection.prepareStatement(
+        """SELECT local_date,json_extract(payload,'$.basalMetabolismKcal') FROM health_records
+           WHERE dataset='body' AND local_date<=? AND json_type(payload,'$.basalMetabolismKcal') IN ('integer','real')
+           AND json_extract(payload,'$.basalMetabolismKcal')>0 ORDER BY local_date DESC,measured_at DESC,source_id DESC LIMIT 1"""
+    ).use { q -> q.setString(1, date.toString()); q.executeQuery().use { if (it.next()) BasalMeasurement(it.getString(1), it.getDouble(2)) else BasalMeasurement() } }
     @Synchronized fun collectionRequest(): HealthCollectionRequestResult = health.requestCollection()
     @Synchronized fun collectionState(request: HealthCollectionStateRequest): HealthCollectionState = health.updateCollection(request)
     @Synchronized fun healthManifest(scope: String = "complete"): HealthBackupManifest = health.manifest(scope)

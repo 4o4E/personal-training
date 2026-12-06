@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, quote, urlsplit
 from urllib.request import Request, urlopen
 
-KINDS = ("muscle", "media", "exercise", "gym", "equipment", "program", "plan", "session", "arrangement", "activity")
+KINDS = ("muscle", "media", "exercise", "gym", "equipment", "program", "plan", "session", "arrangement", "activity", "diet")
 HEALTH_DATASETS = ("steps", "calories", "heartRate", "restingHeartRate", "sleep", "body", "activity")
 
 
@@ -79,8 +79,8 @@ def parser():
     history = sub.add_parser("history", help="按真实训练开始日期查询，日期为 UTC+8")
     history.add_argument("--from", dest="from_date")
     history.add_argument("--to", dest="to_date")
-    recommend = sub.add_parser("recommend", help="按部位、已有动作和健身房查找训练或拉伸")
-    recommend.add_argument("--type", choices=("strength", "stretch"), default="strength")
+    recommend = sub.add_parser("recommend", help="按部位、已有动作和健身房查找动作")
+    recommend.add_argument("--type", choices=("strength", "stretch", "warmup"), default="strength")
     recommend.add_argument("--muscles", help="部位 ID，逗号分隔")
     recommend.add_argument("--exercises", help="已有动作 ID，逗号分隔")
     recommend.add_argument("--gym")
@@ -111,6 +111,10 @@ def parser():
 
 
 def run(args, client):
+    if args.command in ("put", "delete", "sync", "import", "upload", "health-collect"):
+        capabilities = client.request("GET", "/v1/capabilities")
+        if (capabilities.get("formatVersion"), capabilities.get("backupFormatVersion"), capabilities.get("healthApiVersion")) != (7, 7, 1):
+            raise ValueError("后端格式不匹配，未写入；请配套升级至 v7")
     if args.command == "list":
         query = {"includeDeleted": str(args.include_deleted).lower()}
         if args.kind:

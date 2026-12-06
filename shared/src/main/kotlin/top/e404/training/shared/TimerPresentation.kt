@@ -8,10 +8,10 @@ fun TimerState.displayText(now: Long): String {
         return if (type == "rest") {
             "休息 ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
         } else {
-            "拉伸 ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
+            "${if (type == "exercise") "拉伸" else "计时"} ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
         }
     }
-    if (type != "rest") return "拉伸计时结束"
+    if (type != "rest") return if (type == "exercise") "拉伸计时结束" else "计时结束"
     val extraSeconds = (now - deadline) / 1000
     return "额外休息 $extraSeconds 秒"
 }

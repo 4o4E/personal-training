@@ -86,12 +86,30 @@ internal fun adjustedValue(value: String, step: Double, direction: Int, minimum:
 internal fun poundsAsKilograms(value: String): String? =
     value.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { String.format(Locale.ROOT, "%.1f kg", it * 0.45359237) }
 
+/** 训练录入和分化设置使用同一张动作图和同一套数值控件。 */
+@Composable
+internal fun WorkoutTargetInputs(
+    amount: String, onAmount: (String) -> Unit, unit: String, weightStep: Double, onUnit: () -> Unit,
+    goal: String, onGoal: (String) -> Unit, timed: Boolean, image: @Composable (Modifier) -> Unit
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val imageWidth = (maxWidth - 200.dp).coerceIn(64.dp, 112.dp)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            image(Modifier.width(imageWidth).height(106.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                WorkoutWeightRocker(amount, onAmount, unit, weightStep, onUnit)
+                WorkoutRockerInput(goal, onGoal, if (timed) "秒" else "次", Modifier.width(92.dp))
+            }
+        }
+    }
+}
+
 @Composable
 internal fun WorkoutWeightRocker(
     value: String, onValueChange: (String) -> Unit, unit: String, step: Double, onUnitClick: () -> Unit
 ) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        WorkoutRockerInput(value, onValueChange, unit, Modifier.width(128.dp), step, onUnitClick)
+        WorkoutRockerInput(value, onValueChange, unit, Modifier.width(112.dp), step, onUnitClick)
         if (unit == "lb") poundsAsKilograms(value)?.let {
             Text(it, style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
         }
@@ -101,21 +119,17 @@ internal fun WorkoutWeightRocker(
 @Composable
 internal fun WorkoutRockerInput(
     value: String, onValueChange: (String) -> Unit, unit: String, modifier: Modifier = Modifier,
-    step: Double = 1.0, onUnitClick: (() -> Unit)? = null
+    step: Double = 1.0, onUnitClick: (() -> Unit)? = null, allowZero: Boolean = false
 ) {
     val weight = onUnitClick != null
-    val minimum = if (weight) BigDecimal.ZERO else BigDecimal.ONE
+    val minimum = if (weight || allowZero) BigDecimal.ZERO else BigDecimal.ONE
     val current by rememberUpdatedState(value)
     val update by rememberUpdatedState(onValueChange)
     val currentStep by rememberUpdatedState(step)
     val focus = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
     val colors = MaterialTheme.colorScheme
-    val dark = colors.surface.luminance() < 0.5f
-    val fieldColor = if (dark) Color(0xFF10263B) else Color(0xFFF0F7FE)
-    val rockerColor = if (dark) Color(0xFF23445F) else Color(0xFFD3E8FB)
-    val outline = if (dark) Color(0xFF456581) else Color(0xFFA3BED3)
-    val style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+    val style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
 
     fun tap(direction: Int) {
         focus.clearFocus()
@@ -126,26 +140,26 @@ internal fun WorkoutRockerInput(
     }
 
     Surface(
-        modifier.height(48.dp), shape = RoundedCornerShape(10.dp),
-        color = fieldColor, contentColor = colors.onSurface,
-        border = BorderStroke(1.dp, outline)
+        modifier.height(48.dp), shape = MaterialTheme.shapes.small,
+        color = colors.surfaceContainerLow, contentColor = colors.onSurface,
+        border = BorderStroke(1.dp, colors.outlineVariant)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             BasicTextField(
-                value, { if (validWorkoutNumber(it, weight)) onValueChange(it) },
-                Modifier.weight(1f).padding(start = 10.dp).semantics { contentDescription = "输入$unit" },
+                value, { if (validWorkoutNumber(it, weight, allowZero)) onValueChange(it) },
+                Modifier.weight(1f).padding(start = 6.dp).semantics { contentDescription = "输入$unit" },
                 textStyle = style.copy(color = colors.onSurface), singleLine = true, cursorBrush = SolidColor(colors.primary),
                 keyboardOptions = KeyboardOptions(keyboardType = if (weight) KeyboardType.Decimal else KeyboardType.Number)
             )
             Box(
                 Modifier.fillMaxHeight().then(if (onUnitClick != null) Modifier.clickable(
                     role = Role.Button, onClickLabel = "切换重量单位", onClick = onUnitClick
-                ) else Modifier).padding(start = 4.dp, end = 12.dp),
+                ) else Modifier).padding(horizontal = 3.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(unit, color = if (weight) colors.primary else colors.onSurface, style = style, maxLines = 1)
             }
-            Column(Modifier.width(34.dp).fillMaxHeight().background(rockerColor).pointerInput(unit, minimum) {
+            Column(Modifier.width(26.dp).fillMaxHeight().background(colors.surfaceContainerHigh).pointerInput(unit, minimum) {
                 val threshold = 14.dp.toPx()
                 awaitEachGesture {
                     val down = awaitFirstDown().also { it.consume() }
@@ -201,8 +215,9 @@ internal fun WorkoutRockerInput(
     }
 }
 
-private fun validWorkoutNumber(text: String, weight: Boolean): Boolean =
-    text.isEmpty() || if (weight) weightInputPattern.matches(text) else (text.toIntOrNull() ?: 0) >= 1
+private fun validWorkoutNumber(text: String, weight: Boolean, allowZero: Boolean = false): Boolean =
+    text.isEmpty() || if (weight) weightInputPattern.matches(text)
+    else text.all(Char::isDigit) && text.toIntOrNull()?.let { it >= if (allowZero) 0 else 1 } == true
 
 @Composable
 internal fun WorkoutCountInput(value: String, onValueChange: (String) -> Unit, modifier: Modifier = Modifier) =

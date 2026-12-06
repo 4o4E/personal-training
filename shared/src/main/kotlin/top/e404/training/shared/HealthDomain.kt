@@ -68,10 +68,12 @@ inline fun <reified T> HealthRecord.decodePayload(json: Json = wireJson): T = js
     val payload: JsonObject
 )
 
+@Serializable data class BasalMeasurement(val date: String? = null, val kcal: Double? = null)
+
 @Serializable data class HealthCapabilities(
     val appVersion: String,
-    val formatVersion: Int = 6,
-    val backupFormatVersion: Int = 6,
+    val formatVersion: Int = BUSINESS_FORMAT,
+    val backupFormatVersion: Int = BUSINESS_FORMAT,
     val healthApiVersion: Int = 1
 )
 
