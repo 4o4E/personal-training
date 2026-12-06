@@ -108,7 +108,31 @@ class HealthBehaviorTest {
         assertEquals(listOf(row), seen)
         assertFails { readBackup(ByteArrayInputStream(bytes.toByteArray()), directory.resolve("media-no-consumer")) }
     }
-    @Test fun `运动摘要导入只保存原始健康记录且不生成或覆盖用户活动`() {
+    @Test fun `空白日补全多场非力量运动并保留删除及手动记录`() {
+        val date = LocalDate.parse("2026-10-27")
+        val start = date.atStartOfDay(java.time.ZoneOffset.ofHours(8)).toInstant().toEpochMilli()
+        fun row(id: String, key: String, secs: Int, offset: Int = 0): HealthRecord {
+            val time = start + offset * 86_400_000L
+            return HealthRecord(id,date.plusDays(offset.toLong()).toString(),time,wireJson.encodeToJsonElement(
+                ActivityPayload(key,startAt=time,endAt=time+secs*1000L,durationSeconds=secs)).jsonObject)
+        }
+        val inputs = listOf(row("short","badminton",599),row("bird","badminton",600),row("swim","pool_swimming",1800),
+            row("weights","strength_training",3600),row("occupied","pool_swimming",650,1))
+        Store(directory, emptyList()).use { store ->
+            val manual = ActivityRecord("manual","徒步",date.plusDays(1).toString())
+            store.sync(SyncRequest(mutations=listOf(Mutation(document(Kind.activity,manual.id,manual),0))))
+            inputs.forEach { store.healthImport(HealthImportRequest(HealthDataset.activity,listOf(it))) }
+            val acts = store.list(Kind.activity)
+            assertEquals(setOf("徒步","羽毛球","泳池游泳"), acts.map { it.value<ActivityRecord>().name }.toSet())
+            val swim = acts.single { it.value<ActivityRecord>().name == "泳池游泳" }
+            store.sync(SyncRequest(mutations=listOf(Mutation(swim.copy(deleted=true),swim.revision))))
+            store.healthImport(HealthImportRequest(HealthDataset.activity,inputs))
+        }
+        Store(directory, emptyList()).use { store ->
+            assertEquals(setOf("徒步","羽毛球"),store.list(Kind.activity).map { it.value<ActivityRecord>().name }.toSet())
+        }
+    }
+    @Test fun `旧隐藏投影不阻止补录且保留显式导入的运动`() {
         Store(directory, emptyList()).use { store ->
             val start = 1_793_059_200_000L
             fun healthRecord(duration: Int, distance: Double) = HealthRecord(
@@ -131,7 +155,7 @@ class HealthBehaviorTest {
             val first = healthRecord(13_854, 12_040.0)
             val result = store.healthImport(HealthImportRequest(HealthDataset.activity, listOf(first)))
             assertEquals(1, result.accepted)
-            assertEquals(listOf(auto), store.list(Kind.activity).map { it.value<ActivityRecord>() })
+            assertEquals(2, store.list(Kind.activity).size)
             assertEquals(auto, store.get(Kind.activity, auto.id)!!.value<ActivityRecord>())
             assertTrue(auto.isXiaomiAutoProjection())
             assertFalse(imported.isXiaomiAutoProjection())

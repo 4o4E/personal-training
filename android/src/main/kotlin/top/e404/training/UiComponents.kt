@@ -134,13 +134,10 @@ fun doubleInput(text: String, name: String): Double = text.toDoubleOrNull() ?: t
         Box(modifier.padding(24.dp), contentAlignment = androidx.compose.ui.Alignment.Center) { CircularProgressIndicator() }
     }
 }
-@Composable private fun CachedExerciseImage(url: String, repository: TrainingRepository) {
-    CachedExerciseMedia(url, false, repository)
-}
 @Composable
 internal fun ExerciseCardImage(
     exercise: Exercise, state: AppData, repository: TrainingRepository,
-    modifier: Modifier, animate: Boolean = false
+    modifier: Modifier, animate: Boolean = true
 ) = key(exercise.id) {
     var detail by remember(exercise.id) { mutableStateOf(false) }
     val media = exercise.mediaIds.firstNotNullOfOrNull { state.record(Kind.media, it)?.value<Media>() }
@@ -175,7 +172,7 @@ internal fun ExerciseCardImage(
     }
 }
 
-@Composable private fun CachedExerciseMedia(url: String, video: Boolean, repository: TrainingRepository) {
+@Composable private fun CachedExerciseMedia(url: String, video: Boolean, repository: TrainingRepository, preview: ExerciseThumb?) {
     var file by remember(url, video) { mutableStateOf<java.io.File?>(null) }
     var failure by remember(url, video) { mutableStateOf<String?>(null) }
     var attempt by remember(url, video) { mutableIntStateOf(0) }
@@ -199,15 +196,17 @@ internal fun ExerciseCardImage(
             loading = { Box(Modifier.fillMaxWidth().padding(24.dp)) { CircularProgressIndicator() } },
             error = { Text("已缓存图片无法读取", Modifier.padding(12.dp), color = MaterialTheme.colorScheme.error) }
         )
-    } else if (failure != null) {
-        Column(Modifier.fillMaxWidth().padding(12.dp)) {
-            Text("教学媒体下载失败：$failure", color = MaterialTheme.colorScheme.error)
-            TextButton(onClick = { failure = null; attempt++ }) { Text("重试下载") }
-        }
     } else {
-        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            CircularProgressIndicator()
-        }
+        val context = LocalContext.current
+        val demo = preview?.demo
+        if (demo != null) ExerciseVideo(Uri.parse("android.resource://${context.packageName}/raw/$demo"), Modifier.fillMaxWidth().height(230.dp))
+        else if (preview?.illustration != null) AsyncImage(preview.illustration, "动作图解", Modifier.fillMaxWidth().height(230.dp), contentScale = ContentScale.Fit)
+        if (failure != null) {
+            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                Text("教学媒体下载失败：$failure", color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = { failure = null; attempt++ }) { Text("重试下载") }
+            }
+        } else Text(if (video) "正在下载原片…" else "正在下载原图…", style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -271,13 +270,16 @@ private fun distinctGuideSteps(steps: List<String>, excluding: List<String> = em
     val guide = current?.guide
     val imageUrl = guide?.imageUrl?.takeIf(String::isNotBlank)
     val videoUrl = guide?.videoUrl?.takeIf(String::isNotBlank)
+    val media = exercise.mediaIds.firstNotNullOfOrNull { state.record(Kind.media, it)?.value<Media>() }
+    val preview by produceState<ExerciseThumb?>(null, exercise.id, media, repository) { value = repository.exercisePreview(exercise.id, media) }
     FormDialog(exercise.name, onDismiss) {
         Text(when (exercise.type) { "stretch" -> "拉伸动作"; "warmup" -> "准备活动"; else -> "力量训练" }, color = MaterialTheme.colorScheme.primary)
-        if (videoUrl != null) CachedExerciseMedia(videoUrl, true, repository) else if (imageUrl != null) CachedExerciseImage(imageUrl, repository)
+        if (videoUrl != null) CachedExerciseMedia(videoUrl, true, repository, preview)
+        else if (imageUrl != null) CachedExerciseMedia(imageUrl, false, repository, preview)
         Text("主要部位：" + exercise.muscles.joinToString("、") { muscles[it]?.name ?: it })
         if (exercise.secondaryMuscles.isNotEmpty()) Text("辅助涉及：" + exercise.secondaryMuscles.joinToString("、") { muscles[it]?.name ?: it })
         Text("器械条件：" + equipmentRequirementText(exercise.equipmentTags, tagNames))
-        if (videoUrl == null && imageUrl == null) exercise.mediaIds.forEach { id -> state.record(Kind.media, id)?.value<Media>()?.let { MediaImage(it, repository, Modifier.fillMaxWidth().height(260.dp)) } }
+        if (current != null && videoUrl == null && imageUrl == null) exercise.mediaIds.forEach { id -> state.record(Kind.media, id)?.value<Media>()?.let { MediaImage(it, repository, Modifier.fillMaxWidth().height(260.dp)) } }
         Text("执行方式", style = MaterialTheme.typography.titleMedium)
         exercise.instructions.forEachIndexed { index, text -> Text("${index + 1}. $text") }
         if (exercise.unilateral) Text("需要区分左右侧时，请在计划组中分别选择左侧和右侧。")
@@ -402,7 +404,7 @@ internal fun equipmentRequirementText(equipmentTags: List<String>, names: Map<St
                         val exercise = choice.exercise
                         Card(Modifier.fillMaxWidth()) {
                             Row(Modifier.padding(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                ExerciseCardImage(exercise, state, repository, Modifier.size(78.dp))
+                                ExerciseCardImage(exercise, state, repository, Modifier.size(78.dp), animate = detail == null)
                                 Column(Modifier.weight(1f)) {
                                     Text(exercise.name, style = MaterialTheme.typography.titleSmall)
                                     Text(exercise.muscles.joinToString("、") { muscleNames[it] ?: it }, style = MaterialTheme.typography.bodySmall)

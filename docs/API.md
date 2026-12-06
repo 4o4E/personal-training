@@ -95,7 +95,7 @@
 - `Session.snapshot` 是开始时计划副本，`items`、`exercises`、`results` 描述本次实际训练。普通编辑可订正实际动作及器械，保留既有实际组的读数与完成时间，不能据此改写开始时计划或增加完成组。没有完成组的动作可以替换；部分完成后换练则保留旧动作完成组、跳过旧条目剩余目标，并为新动作建立待执行目标。已有实际组必须保留有效条目与目标下标。
 - 历史动作缺失器械条件时，客户端对主动作和训练内嵌说明进行资料补全显示：名称明确的绳索／哑铃类别可恢复，其余标记未知；不据此更换动作身份或改变实际读数。导入同样先归一资料，避免重复导入仅因标签补全产生冲突。
 - `ActivityRecord` 使用独立 `kind=activity`，字段含 `id`、`name`、`localDate`、可空 `durationSeconds`、`distanceMeters`、`notes`、`sourceId`、`startedAt`、`endedAt`。已知结束不得早于开始；起始时间已知时日期必须匹配其UTC+8日期。来源时长与起止间隔分别保留。
-- 活动不属于 `Session`，不进入训练组统计或分化轮换。用户活动及日历记录只包含用户明确手动录入或明确导入的活动；自动采集的小米摘要不创建或更新`ActivityRecord`，只在健康数据详情读取。既有自动投影仅在`id`以`xiaomi-`开头且`sourceId`以`misports:activities:`开头时识别为隐藏条目；不得只按`sourceId`前缀过滤，例如明确导入徒步`activity-misports-20261017-walking`及手动UUID必须保留。此规则不删除或修改活动及健康原始资料，不改变schema和格式版本。
+- 活动不进入力量组统计或分化轮换。后端对没有用户运动实绩的日期，按手环来源补录满 600 秒的非力量场次；旧隐藏投影不代表手动实绩。补录记录参加正常同步。重复采集不覆盖编辑，不恢复用户已删除的场次。
 - `GET /v1/history` 的日期筛选同时作用于 Session 与可见的用户活动，但训练统计只依据实际 Session 组计算。
 
 ## 健康数据 API v1
@@ -103,8 +103,6 @@
 除 `GET /health` 外，以上所有路径均使用 `Authorization: Bearer <唯一token>`。健康数据使用专用SQLite表，不进入 `documents`、`/v1/sync` 或普通历史文档流。时间戳全部为 epoch 毫秒，`localDate` 为 UTC+8 日期；健康源秒时间只在采集边界乘以 1000。缺失字段使用 `null` 或省略，绝不将缺失写成 0。自然来源键相同且内容完全相同的重试返回 `unchanged`，不增加日期修订。
 
 `GET /v1/capabilities` 返回当前 `appVersion`、`formatVersion:7`、`backupFormatVersion:7`、`healthApiVersion:1`。客户端必须在写入前核对格式版本，不匹配时停止写入。
-
-`diet` 文档支持增量同步和修订冲突。`id`、UTC+8 `localDate`、毫秒 `recordedAt` 必填；`text` 与 `mediaIds` 至少一项非空，图片必须引用存在的 `media`。`caloriesKcal` 接受非负有限数或 `null`，`notes` 可空。回填只修改热量并提交读取时的 revision；仍被引用的图片不可删除。
 
 健康导入请求形如 `{"dataset":"steps","records":[{"sourceId":"...", "localDate":"2026-10-27","measuredAt":179...,"payload":{"steps":123,"distanceMeters":45.0,"caloriesKcal":2.1,"deviceId":null,"source":"cloud"}}]}`。每批只能包含一个 `HealthDataset`，来源标识在该批内唯一；服务端严格解码对应的共享 `@Serializable` payload，未知字段拒绝。`HealthImportResult` 为 `accepted`、`unchanged`、`revisionByDate`。
 
@@ -118,11 +116,11 @@
 - `body`: `weightKg: Double`、`bmi/bodyFatPct/muscleMassKg/muscleRatePct/skeletalMuscleMassKg/bodyMoistureMassKg/moistureRatePct/boneMassKg/proteinMassKg/proteinRatePct/fatMassKg/fatFreeBodyKg/visceralFat/basalMetabolismKcal/bodyAge/bodyScore/whr/standardWeightKg: Double?`、`extra: JsonObject?`、`deviceId: String?`。体脂等率值保留源数值，不再猜测比例换算。
 - `activity`: `sportKey: String`、`sportCategory: String?`、`sportTypeCode: Int?`、`startAt/endAt: Long`、`durationSeconds: Int?`、`mainPosture: Int?` 原样保留源编码不解释成文本，其余摘要值依 `ActivityPayload` 定义。距离是米、时长是秒、速度是米/秒、步幅是厘米、配速依字段分别为秒/公里或秒/100米；来源运动时长不由端点差重算。
 
-`HealthDaySummary`含`localDate`、`revision`及可空`steps`、`distanceMeters`、`stepCaloriesKcal`、`calorieMinutesKcal`、`heartRateSamples`、`restingHeartRateBpm`、`sleepSessions`、`bodyMeasurements`、`activities`。每个字段无观测时为空；其中`activities`是只读健康运动摘要，不代表用户活动`ActivityRecord`，不自动投影进用户运动列表或日历。`HealthDaysResponse`为`days`和`revisionByDate`。日汇总只在请求范围内查询。
+`GET /v1/health/days` 返回日期汇总与修订。传 `energy=true` 时，对有活动消耗的日期附加可用的 `basalKcal`，取该日或之前最近的有效测量。估算总消耗为此值加 `calorieMinutesKcal`（空时改用 `stepCaloriesKcal`），任一缺失则无估算。`activities` 是设备运动摘要数量，不是力量组数。
 
 详情页固定最多 500 条，按 `measuredAt,sourceId` 升序。`HealthRecordsPage` 包含 `date`、`dataset`、该日期 `revision`、`records` 和可空 `nextCursor`；把游标原样传给下一页。页间 revision 改变必须重新读取该日期/数据集，不能标记混合版本完整。
 
-`POST /v1/health/collection/request`不需要请求体；已有待执行、运行中或提交中的请求会合并并返回`requested:false`。`HealthStatus`的`coveredDates`和`revisionByDate`表示服务端已有记录的日期，`collection`为`HealthCollectionState`：`requested`、`stage`、`phase`、`requestedAt`、`startedAt`、`submittedAt`、`lastSuccessAt`、`failedAt`、`error`（除`stage`外可空）。阶段为`idle/requested/running/submitted/published/succeeded/failed`。状态事件请求为`{"event":"started|submitted|published|succeeded|failed","phase":null,"error":null}`；`published`只表示发布已有资料，不推进`lastSuccessAt`，但更新`submittedAt`并清除本次错误；只有`succeeded`（完整采集轮次成功）推进`lastSuccessAt`。`published`为终态，可再次请求采集；`failed`不更新`lastSuccessAt`。健康运动摘要是只读健康事实；采集及`/v1/health/import`不得自动创建或更新用户`ActivityRecord`。
+`POST /v1/health/collection/request` 不需要请求体；已有待执行、运行中或提交中的请求会合并并返回 `requested:false`。`HealthStatus.coveredDates` 和 `revisionByDate` 声明已有日期；`collection` 是 `HealthCollectionState`，字段为 `requested`、`stage`、`phase`、`requestedAt`、`startedAt`、`submittedAt`、`lastSuccessAt`、`failedAt`、`error`。阶段包括 `idle/requested/running/submitted/published/succeeded/failed`。状态事件格式为 `{"event":"started|submitted|published|succeeded|failed","phase":null,"error":null}`；`published` 只表示发布已有资料，更新 `submittedAt` 并清除本次错误，属于可再次请求采集的终态。仅 `succeeded` 推进 `lastSuccessAt`，`failed` 保留上次成功时间。健康摘要保留原始事实；符合条件的非力量场次另行生成运动记录。
 
 所有健康DTO位于 `shared/src/main/kotlin/top/e404/training/shared/HealthDomain.kt`，可直接复用 `HealthRecord.decodePayload<T>()`；不要在客户端另建同义模型。
 ## 同步
@@ -152,7 +150,7 @@
 
 ZIP 内含：
 
-`data.json` 导出 `formatVersion:7`，读取兼容 v1–v7。v6 起必须有 `healthManifest`：`scope`（`complete` / `cache`）、`coveredDates`、`datasets` 和 `recordCount`。健康记录逐行置于 `health.jsonl`，不装入业务 JSON。饮食记录保存在 `documents`，其用户图片随素材文件恢复；不进入按日期分享包。
+`data.json` 导出 `formatVersion:7`，支持无饮食记录的 v1–v7 训练包。v6 起须含 `healthManifest`：`scope`、`coveredDates`、`datasets` 和 `recordCount`。健康记录逐行置于 `health.jsonl`。
 
 服务器 `/v1/export` 始终导出 `scope=complete` 和全量健康资料；服务器 `/v1/import` 只接受完整范围，缓存包必须拒绝，不得用部分资料覆盖服务器。`replace=false` 对健康自然键已有的不同内容返回409并保留冲突；`replace=true` 才允许覆盖。内容相同重复导入幂等，不增加记录或日期修订。手机离线备份可设为 `scope=cache`，清单只声明本机已下载日期/数据集，不能称作完整健康备份；含完整健康资料的恢复需在线使用同一后端导入接口。
 - 完整后端备份包含业务文档、用户上传图像和全量健康资料，不包含 SmartWorkout 图片或视频；这些公开媒体由手机直接从来源网站下载并仅缓存在手机，可按需重新下载，不经过后端 `/v1/files` 文件接口。

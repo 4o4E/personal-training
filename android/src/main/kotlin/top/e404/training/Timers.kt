@@ -114,19 +114,22 @@ object TimerEngine {
         return NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
             .setContentIntent(showIntent(context))
-            .setOnlyAlertOnce(true).setSilent(true).setOngoing(true).setCategory(Notification.CATEGORY_PROGRESS)
-            .setWhen(timer.deadline).setShowWhen(false)
+            .setOnlyAlertOnce(true).setOngoing(true).setCategory(Notification.CATEGORY_PROGRESS)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(timer.label))
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setRequestPromotedOngoing(Build.VERSION.SDK_INT >= 36)
-            .addAction(android.R.drawable.ic_lock_idle_alarm, if (timer.type == "rest") "结束休息" else "结束计时", stopAlertIntent(context, timer))
+            .addAction(android.R.drawable.ic_lock_idle_alarm, if (timer.type == "rest") "停止休息" else "结束计时", stopAlertIntent(context, timer))
             .apply { updateActive(this, timer, now) }
     }
 
     fun updateActive(builder: NotificationCompat.Builder, timer: TimerState, now: Long) {
-        val title = timer.displayText(now)
+        val overtime = timer.notified
+        val title = if (overtime && timer.type == "rest") "额外休息"
+            else if (overtime) timer.displayText(now)
+            else when (timer.type) { "rest" -> "休息"; "exercise" -> "拉伸"; else -> "计时" }
+        val ticking = !overtime || timer.type == "rest"
         builder.setContentTitle(title).setContentText(timer.label)
-            .setWhen(timer.deadline).setShowWhen(false)
-        if (Build.VERSION.SDK_INT >= 36) builder.setShortCriticalText(title)
+            .setWhen(timer.deadline).setUsesChronometer(ticking).setChronometerCountDown(!overtime).setShowWhen(ticking)
     }
 
     fun postActive(context: Context, builder: NotificationCompat.Builder) {

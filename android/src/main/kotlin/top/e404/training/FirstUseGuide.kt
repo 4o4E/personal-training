@@ -38,7 +38,6 @@ import android.content.pm.PackageManager
             0 -> {
                 Text("按照列表训练，完成一组后进入组间休息", style = MaterialTheme.typography.headlineSmall)
                 InfoCard("开始训练") { Text("进入当日训练页面即可逐组记录。完成一组后按该组要求计时休息；实际训练和拉伸分别统计。") }
-                InfoCard("饮食热量") { Text("按日期记录文字、照片和已知热量。") }
                 InfoCard("运动记录") { Text("查看实际完成的组、原始 kg/lb 读数和训练反馈；计划组不会自动算作完成组。") }
                 Text("在分化设置中选好每项训练的部位和动作。缺少的器械可以在选动作时标记，相关动作会排在最后。")
             }

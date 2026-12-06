@@ -86,6 +86,7 @@ private fun initialDayDrafts(documents: List<Document>): Map<String, String> = b
         when (doc.kind) {
             Kind.session -> {
                 val session = doc.value<Session>()
+                put(dayField(doc, "notes"), session.notes)
                 session.items.forEach { item ->
                     put(dayField(doc, "item-${item.id}/notes"), item.notes)
                     put(dayField(doc, "item-${item.id}/exerciseId"), item.exerciseId)
@@ -119,7 +120,7 @@ private fun initialDayDrafts(documents: List<Document>): Map<String, String> = b
 }
 
 @Composable
-internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, viewModel: TrainingViewModel, onDismiss: () -> Unit) {
+internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, viewModel: TrainingViewModel, onResumeToday: () -> Unit, onDismiss: () -> Unit) {
     val day = LocalDate.parse(date)
     val allSessions = remember(state.documents[Kind.session]) { state.records(Kind.session).map { it.value<Session>() } }
     val plans = remember(state.documents[Kind.plan]) { state.records(Kind.plan).map { it.value<Plan>() } }
@@ -149,8 +150,8 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
     val visibleDocuments = if (editing) originals else currentDocuments
     val dirty = remember(drafts, removed, originals) { originals.any { dayDocumentKey(it) in removed || docChanged(it, drafts) } }
     fun update(doc: Document, field: String, value: String) { drafts = drafts + (dayField(doc, field) to value); errorMessage = null }
-    fun beginEditing() {
-        originals = currentDocuments.toList()
+    fun beginEditing(kind: Kind) {
+        originals = currentDocuments.filter { it.kind == kind }
         drafts = initialDayDrafts(originals)
         removed = emptySet()
         editing = true
@@ -167,11 +168,10 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
         BoxWithConstraints(Modifier.systemBarsPadding().imePadding()) {
             Surface(Modifier.widthIn(max = 560.dp).fillMaxWidth().heightIn(max = maxHeight * 0.9f).padding(horizontal = 16.dp), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("$date 运动记录", style = MaterialTheme.typography.titleLarge)
+                Text(if (editing && originals.firstOrNull()?.kind == Kind.session) "$date 继续训练" else "$date 运动记录", style = MaterialTheme.typography.titleLarge)
                 LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(bottom = 4.dp)) {
-                    healthDateDetails(state, day, expandedHealthDetails, { expandedHealthDetails = it }, expandedHealth) { expandedHealth = it }
-                    item(key = "diet") { DietDay(date.toString(), state, viewModel) }
-                    previews.forEachIndexed { index, preview ->
+                    if (!editing) healthDateDetails(state, day, expandedHealthDetails, { expandedHealthDetails = it }, expandedHealth) { expandedHealth = it }
+                    if (!editing) previews.forEachIndexed { index, preview ->
                         item(key = "preview-$index") { Text("待训练计划 · ${preview.fullName}", style = MaterialTheme.typography.bodySmall) }
                     }
                     items(visibleDocuments, key = { dayDocumentKey(it) }) { original ->
@@ -208,9 +208,12 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
                                 saving = false; errorMessage = failure.message ?: "日期格式无效"
                             }
                         }) { Text(if (saving) "保存中…" else "保存") }
-                    } else if (currentDocuments.any { doc -> doc.kind == Kind.activity || doc.value<Session>().status != "active" }) {
-                        TextButton(onClick = { beginEditing() }) { Text("修改") }
-                }
+                    } else {
+                        if (currentDocuments.any { it.kind == Kind.activity })
+                            TextButton(onClick = { beginEditing(Kind.activity) }) { Text("编辑其他运动") }
+                        if (currentDocuments.any { it.kind == Kind.session })
+                            TextButton(onClick = { if (day == today) onResumeToday() else beginEditing(Kind.session) }) { Text("继续训练") }
+                    }
             }
         }
         }

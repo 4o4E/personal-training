@@ -14,6 +14,7 @@ import top.e404.training.shared.wireJson
     val programId: String? = null,
     val slotPlans: Map<String, Map<String, String>> = emptyMap(),
     val timerRingtoneUri: String? = "",
+    val restAlertSeconds: Int = 0,
     val weightSteps: Map<String, Double> = emptyMap(),
     val missingEquipment: Set<String> = emptySet()
 )
@@ -37,6 +38,10 @@ class AppPreferences(context: Context) {
         mutable.value.programId to mutable.value.slotPlans
     fun clearLegacyChoices() = save(mutable.value.copy(programId = null, slotPlans = emptyMap()))
     fun timerRingtone(value: String?) = save(mutable.value.copy(timerRingtoneUri = value))
+    fun restAlertSeconds(value: Int) {
+        require(value >= 0)
+        save(mutable.value.copy(restAlertSeconds = value))
+    }
     fun setEquipmentMissing(tag: String, missing: Boolean) {
         val choices = mutable.value
         save(choices.copy(missingEquipment = if (missing) choices.missingEquipment + tag else choices.missingEquipment - tag))

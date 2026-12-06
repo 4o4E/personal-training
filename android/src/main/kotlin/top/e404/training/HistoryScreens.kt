@@ -32,6 +32,8 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import top.e404.training.shared.*
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
@@ -69,15 +71,15 @@ private data class CalendarMonthWatermark(
     val coveredHealthDates = remember(state.health.healthStatus?.coveredDates) {
         state.health.healthStatus?.coveredDates.orEmpty().map { LocalDate.parse(it) }
     }
-    val dietDates = remember(state.documents[Kind.diet]) { state.records(Kind.diet).map { LocalDate.parse(it.value<DietEntry>().localDate) }.distinct() }
-    val actualDates = remember(sessions, activities, state.health.days, coveredHealthDates, dietDates) {
-        sessions.map(::sessionDate) + activities.map { LocalDate.parse(it.localDate) } + dietDates +
+    val energyByDate = remember(state.health.days) { state.health.days.associate { LocalDate.parse(it.localDate) to it.estimatedTotalKcal() } }
+    val actualDates = remember(sessions, activities, state.health.days, coveredHealthDates) {
+        sessions.map(::sessionDate) + activities.map { LocalDate.parse(it.localDate) } +
             state.health.days.map { LocalDate.parse(it.localDate) } + coveredHealthDates
     }
     val firstAllowed = remember(actualDates, today) {
         YearMonth.from(actualDates.minOrNull()?.coerceAtMost(today) ?: today).atDay(1)
     }
-    val lastAllowedDate = remember(today, previews, dietDates) { maxOf(today, previews.keys.maxOrNull() ?: today, dietDates.maxOrNull() ?: today) }
+    val lastAllowedDate = remember(today, previews) { maxOf(today, previews.keys.maxOrNull() ?: today) }
     val lastAllowed = remember(lastAllowedDate) { YearMonth.from(lastAllowedDate).atEndOfMonth() }
     val firstWeek = remember(firstAllowed) { firstAllowed.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)) }
     val lastWeek = remember(lastAllowed) { lastAllowed.with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY)) }
@@ -102,7 +104,6 @@ private data class CalendarMonthWatermark(
     LaunchedEffect(visibleMonth) {
         viewModel.refreshHealthDays(visibleMonth.atDay(1), visibleMonth.atEndOfMonth())
     }
-    val monthFormatter = remember { DateTimeFormatter.ofPattern("yyyy年 M月", Locale.CHINA) }
     val months = remember(firstAllowed, lastAllowed) {
         val finalMonth = YearMonth.from(lastAllowed)
         generateSequence(YearMonth.from(firstAllowed)) { month ->
@@ -136,8 +137,8 @@ private data class CalendarMonthWatermark(
     val scrollEvents = remember(overscrollEffect) { overscrollEffect?.withoutVisualEffect() }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("估算总消耗（kcal）", style = MaterialTheme.typography.labelSmall)
         Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(visibleMonth.format(monthFormatter), style = MaterialTheme.typography.titleMedium)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf("一", "二", "三", "四", "五", "六", "日").forEach { weekday ->
                 Text(weekday, Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelLarge)
@@ -188,7 +189,6 @@ private data class CalendarMonthWatermark(
                             val planned = previews[date].orEmpty()
                             val sessionLabels = dailySessions.singleOrNull()?.let(::sessionTrainingLabels).orEmpty()
                                 .map { if (it == "自由锻炼") "自由" else it }
-                            val completedSets = dailySessions.singleOrNull()?.results?.size ?: 0
                             val todayCell = date == today
                             val currentMonthCell = date.year == visibleMonth.year && date.monthValue == visibleMonth.monthValue
                             Column(
@@ -207,6 +207,7 @@ private data class CalendarMonthWatermark(
                                         else Modifier
                                     )
                                     .then(if (selectable) Modifier.clickable { onDay(date.toString()) } else Modifier)
+                                    .semantics { contentDescription = date.toString() }
                                     .then(if (selectable) Modifier else Modifier.alpha(0.38f))
                                     .padding(horizontal = 2.dp, vertical = 2.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
@@ -240,13 +241,9 @@ private data class CalendarMonthWatermark(
                                     style = MaterialTheme.typography.labelSmall,
                                     textAlign = TextAlign.Center
                                 )
-                                val targetSets = planned.mapNotNull { it.targetSets }
-                                val groupLabel = when {
-                                    completedSets > 0 -> "${completedSets}组"
-                                    targetSets.isNotEmpty() -> "${targetSets.sum()}组"
-                                    else -> ""
+                                energyByDate[date]?.let { total ->
+                                    Text("≈${kotlin.math.round(total).toInt()}", maxLines = 1, style = MaterialTheme.typography.labelSmall)
                                 }
-                                Text(groupLabel, maxLines = 1, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
                             }
                         }
                     }

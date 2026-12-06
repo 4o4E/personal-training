@@ -100,7 +100,6 @@ private fun documentDescription(doc: Document, state: AppData, tagNames: Map<Str
         Kind.equipment -> doc.value<Equipment>().let { "${it.name} · ${it.unit} · " + when (it.meaning) { "per_hand" -> "单只重量"; "per_side" -> "单侧配重"; else -> "总重量" } + "\n" + it.tags.joinToString("、") { tag -> tagNames[tag] ?: tag } + "\n${it.instructions}\n${it.notes}" }
         Kind.gym -> doc.value<Gym>().let { "${it.name}\n${it.notes}" }
         Kind.exercise -> doc.value<Exercise>().let { "${it.name}\n主要部位：${parts(it.muscles)}\n辅助部位：${parts(it.secondaryMuscles)}\n" + it.instructions.joinToString("\n") + "\n${it.notes}" }
-        Kind.diet -> doc.value<DietEntry>().let { "${localDateTime(it.recordedAt)}\n${it.text}\n${it.caloriesKcal?.let { kcal -> "$kcal kcal" } ?: "未填热量"}\n${it.notes}" }
         Kind.activity -> doc.value<ActivityRecord>().let { activity -> buildString {
             append("${activity.name} · ${activity.localDate}\n")
             activity.startedAt?.let { append("开始：${localDateTime(it)}\n") }
@@ -118,7 +117,6 @@ private fun documentDescription(doc: Document, state: AppData, tagNames: Map<Str
     if (doc.deleted) return
     val images = when (doc.kind) {
         Kind.media -> listOf(doc.value<Media>())
-        Kind.diet -> doc.value<DietEntry>().mediaIds.mapNotNull { state.record(Kind.media, it)?.value<Media>() }
         Kind.exercise -> doc.value<Exercise>().mediaIds.mapNotNull { state.record(Kind.media, it)?.value<Media>() }
         Kind.equipment -> listOfNotNull(doc.value<Equipment>().mediaId?.let { state.record(Kind.media, it)?.value<Media>() })
         else -> emptyList()

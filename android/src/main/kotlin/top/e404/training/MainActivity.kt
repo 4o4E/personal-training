@@ -89,7 +89,6 @@ class MainActivity : ComponentActivity() {
 
 private object Routes {
     const val workout = "workout"
-    const val diet = "diet"
     const val history = "history"
     const val settings = "settings"
     const val split = "split"
@@ -144,17 +143,8 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
     LaunchedEffect(openWorkout, currentTraining?.id) {
         if (openWorkout) {
             selectedDay = null
-            nav.navigate(Routes.workout) { launchSingleTop = true }
+            nav.popBackStack(Routes.workout, inclusive = false)
             consumedWorkout()
-        }
-    }
-    val mainRoute = route in setOf(Routes.workout, Routes.diet, Routes.history)
-    val navigateMain: (String) -> Unit = { destination ->
-        selectedDay = null
-        nav.navigate(destination) {
-            popUpTo(nav.graph.startDestinationId) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
         }
     }
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
@@ -162,6 +152,7 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
             Text("个人训练", Modifier.padding(24.dp), style = MaterialTheme.typography.headlineSmall)
             NavigationDrawerItem(label = { Text("设置") }, selected = false, onClick = { nav.navigate(Routes.settings); scope.launch { drawer.close() } }, modifier = Modifier.padding(horizontal = 12.dp))
             NavigationDrawerItem(label = { Text("分化设置") }, selected = route == Routes.split, onClick = { nav.navigate(Routes.split); scope.launch { drawer.close() } }, modifier = Modifier.padding(horizontal = 12.dp))
+            NavigationDrawerItem(label = { Text("运动记录") }, selected = route == Routes.history, onClick = { nav.navigate(Routes.history) { launchSingleTop = true }; scope.launch { drawer.close() } }, modifier = Modifier.padding(horizontal = 12.dp))
             NavigationDrawerItem(label = { Text("记录其他运动") }, selected = false, onClick = {
                 val id = newId()
                 editing = document(Kind.activity, id, ActivityRecord(id, "", today.toString()))
@@ -174,10 +165,10 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text(when (route) { Routes.equipment -> "器械设置"; Routes.settings -> "设置"; Routes.split -> "分化设置"; Routes.workout -> "训练"; Routes.diet -> "饮食热量"; else -> "运动记录" }) },
+                    title = { Text(when (route) { Routes.equipment -> "器械设置"; Routes.settings -> "设置"; Routes.split -> "分化设置"; Routes.workout -> "训练"; else -> "运动记录" }) },
                     navigationIcon = {
-                        if (!mainRoute) TextButton(onClick = { nav.popBackStack() }) { Text("返回") }
-                        else IconButton(onClick = { scope.launch { drawer.open() } }, modifier = Modifier.semantics { contentDescription = "打开菜单" }) { NavigationGlyph("菜单") }
+                        if (route != Routes.workout) TextButton(onClick = { nav.popBackStack() }) { Text("返回") }
+                        else IconButton(onClick = { scope.launch { drawer.open() } }, modifier = Modifier.semantics { contentDescription = "打开菜单" }) { MenuGlyph() }
                     },
                     actions = {
                         if (route == Routes.workout && effectiveTodaySession == null) {
@@ -200,25 +191,18 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
                         EquipmentList(choices.missingEquipment, preferences::setEquipmentMissing)
                     }
                     composable(Routes.workout) {
-                        MainRouteContainer(Routes.workout, navigateMain) {
                             when {
                                 workoutTraining != null -> key(workoutTraining.id) { WorkoutScreen(workoutTraining, state, viewModel, permissionRevision) }
                                 completedToday != null -> key(completedToday.id) { CompletedTrainingScreen(completedToday, today, viewModel) }
                                 preparedDate != today -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                                 else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Button(onClick = { nav.navigate(Routes.split) }) { Text("配置分化动作") } }
                         }
-                        }
-                    }
-                    composable(Routes.diet) {
-                        MainRouteContainer(Routes.diet, navigateMain) { DietScreen(state, today, viewModel) }
                     }
                     composable(Routes.history) {
-                        MainRouteContainer(Routes.history, navigateMain) {
                             Box(Modifier.fillMaxSize()) {
                                 HistoryCalendarScreen(state = state, today = today, viewModel = viewModel, onDay = { date -> selectedDay = date })
                                 SnackbarHost(syncSnackbarHostState, Modifier.align(Alignment.BottomCenter))
                             }
-                        }
                     }
                     composable(Routes.settings) {
                         SettingsScreen(viewModel, permissionRevision, preferences, updates)
@@ -235,7 +219,11 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
         scope.launch { drawer.close() }
     }
     selectedDay?.let { date ->
-        DayHistoryDialog(date, today, state, viewModel, onDismiss = { selectedDay = null })
+        DayHistoryDialog(date, today, state, viewModel, onResumeToday = {
+            selectedDay = null
+            viewModel.resumeToday(today)
+            nav.popBackStack(Routes.workout, inclusive = false)
+        }, onDismiss = { selectedDay = null })
     }
     if (showingSyncConflicts) ConflictResolutionDialog(state, viewModel) { showingSyncConflicts = false }
     editing?.let { source -> ActivityEditor(source, viewModel) { editing = null } }
@@ -247,17 +235,12 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
 }
 
 
-@Composable private fun NavigationGlyph(name: String) {
+@Composable private fun MenuGlyph() {
     val color = LocalContentColor.current
     Canvas(Modifier.size(24.dp)) {
         val unit = size.width / 24f
         fun line(x1: Float, y1: Float, x2: Float, y2: Float) = drawLine(color, Offset(x1 * unit, y1 * unit), Offset(x2 * unit, y2 * unit), strokeWidth = 2 * unit)
-        when (name) {
-            "菜单" -> { line(3f, 6f, 21f, 6f); line(3f, 12f, 21f, 12f); line(3f, 18f, 21f, 18f) }
-            "开始训练" -> { line(7f, 4f, 20f, 12f); line(20f, 12f, 7f, 20f); line(7f, 20f, 7f, 4f) }
-            "饮食热量" -> { line(6f, 4f, 6f, 20f); line(9f, 4f, 9f, 9f); line(3f, 4f, 3f, 9f); line(3f, 9f, 9f, 9f); line(18f, 4f, 18f, 20f); line(15f, 5f, 15f, 11f); line(15f, 11f, 18f, 11f) }
-            "运动记录" -> { drawCircle(color, 10 * unit, style = Stroke(2 * unit)); line(12f, 6f, 12f, 12f); line(12f, 12f, 17f, 15f) }
-        }
+        line(3f, 6f, 21f, 6f); line(3f, 12f, 21f, 12f); line(3f, 18f, 21f, 18f)
     }
 }
 
@@ -281,20 +264,3 @@ private fun rememberUtc8Today(): LocalDate {
     return today
 }
 
-/** 主页面保留内容高度与导航位置。 */
-@Composable
-private fun MainRouteContainer(
-    route: String,
-    onNavigate: (String) -> Unit,
-    content: @Composable () -> Unit
-) {
-    Column(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f).fillMaxWidth()) { content() }
-        NavigationBar {
-            listOf(Routes.workout to "开始训练", Routes.diet to "饮食热量", Routes.history to "运动记录").forEach { (destination, title) ->
-                NavigationBarItem(selected = route == destination, onClick = { onNavigate(destination) },
-                    modifier = Modifier.semantics { contentDescription = title }, icon = { NavigationGlyph(title) }, label = { Text(title) })
-            }
-        }
-    }
-}

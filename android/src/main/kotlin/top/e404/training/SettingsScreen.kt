@@ -130,6 +130,14 @@ import java.time.ZoneOffset
             Text(if (notifications) "通知显示已具备" else "通知未授权或提醒渠道已关闭", color = if (notifications) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
             Text(if (exact) "精确定时唤醒权限已具备" else "精确定时唤醒权限未具备", color = if (exact) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
             Text("默认仅振动；选择铃声后按系统媒体音量播放。正常倒计时通知静默。系统勿扰可能抑制声音或振动。", style = MaterialTheme.typography.bodySmall)
+            var seconds by rememberSaveable { mutableStateOf(choices.restAlertSeconds.toString()) }
+            TextInput("休息到时提醒秒数", seconds, { input ->
+                if (input.isEmpty() || input.all(Char::isDigit) && input.toIntOrNull() != null) {
+                    seconds = input
+                    input.toIntOrNull()?.let(preferences::restAlertSeconds)
+                }
+            }, numeric = true, modifier = Modifier.widthIn(max = 200.dp))
+            Text("0：一直提醒，手动停止。大于 0：提醒相应秒数后自动结束休息。", style = MaterialTheme.typography.bodySmall)
             val ringtoneLabel = when {
                 choices.timerRingtoneUri.isNullOrEmpty() -> "无声音（仅振动）"
                 else -> RingtoneManager.getRingtone(context, Uri.parse(choices.timerRingtoneUri))?.getTitle(context) ?: "已选择的系统铃声"

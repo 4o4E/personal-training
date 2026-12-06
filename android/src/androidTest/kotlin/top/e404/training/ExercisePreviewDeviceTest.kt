@@ -19,6 +19,8 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -88,9 +90,14 @@ class ExercisePreviewDeviceTest {
         val selected = SmartWorkoutCatalog.load { name -> app.assets.open(name).bufferedReader().use { it.readText() } }
         val exercise = requireNotNull(selected.exerciseDocument(id, "strength")).value<Exercise>()
         val host = URI(requireNotNull(selected.guide(id)?.videoUrl)).host
+        val direct = InstrumentationRegistry.getArguments().getString("guideProxy") == "direct"
         val connection = object : ProxySelector() {
-            override fun select(uri: URI): List<Proxy> = if (uri.host != host) old.select(uri) else if (allowSource.get()) listOf(Proxy.NO_PROXY)
-                else listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 1)))
+            override fun select(uri: URI): List<Proxy> = when {
+                uri.host != host -> old.select(uri)
+                !allowSource.get() -> listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 1)))
+                direct -> listOf(Proxy.NO_PROXY)
+                else -> old.select(uri)
+            }
             override fun connectFailed(uri: URI, addr: SocketAddress, error: IOException) = Unit
         }
         fun find(v: View): VideoView? = if (v is VideoView && v.isPlaying) v else if (v is ViewGroup)
@@ -107,17 +114,24 @@ class ExercisePreviewDeviceTest {
         try {
             ProxySelector.setDefault(connection)
             val instance = mutableStateOf(isolate(dir))
-            compose.setContent { key(instance.value) { ExerciseCardImage(exercise, AppData(), instance.value, Modifier.size(112.dp,106.dp), animate = true) } }
+            compose.setContent { key(instance.value) { ExerciseCardImage(exercise, AppData(), instance.value, Modifier.size(112.dp,106.dp)) } }
             val smallWidth = (112 * app.resources.displayMetrics.density + .5f).toInt()
             movie(smallWidth - 1, smallWidth + 1)
             assertTrue(File(dir,"media").listFiles()!!.isEmpty())
-            allowSource.set(true)
             fun openPreview() {
                 val label = "${exercise.name} 动作预览"
                 compose.waitUntil(10_000) { compose.onAllNodes(hasContentDescription(label)).fetchSemanticsNodes().size == 1 }
                 compose.onNodeWithContentDescription(label).performClick()
             }
             openPreview(); movie(smallWidth + 2, Int.MAX_VALUE)
+            compose.waitUntil(15_000) { compose.onAllNodes(hasText("重试下载")).fetchSemanticsNodes().isNotEmpty() }
+            allowSource.set(true)
+            compose.onNodeWithText("重试下载").performClick()
+            compose.waitUntil(90_000) {
+                val failure = compose.onAllNodes(hasText("教学媒体下载失败", substring = true)).fetchSemanticsNodes()
+                assertTrue(failure.firstOrNull()?.config?.getOrElse(SemanticsProperties.Text) { emptyList() }.toString(), failure.isEmpty())
+                File(dir,"media").listFiles().orEmpty().any { it.extension == "mp4" }
+            }
             val original = File(dir,"media").listFiles()!!.single { it.extension == "mp4" }
             val reader = MediaMetadataRetriever()
             try { reader.setDataSource(original.path); assertEquals("1920", reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)); assertEquals("1080", reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)) } finally { reader.release() }

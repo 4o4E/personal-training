@@ -45,6 +45,7 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
         finally { connection.autoCommit = true }
         migrateDailySessions()
         health = HealthStore(connection)
+        transaction { importWatchActivities() }
     }
 
     @Synchronized fun get(kind: Kind, id: String): Document? = connection.prepareStatement("SELECT revision,deleted,data FROM documents WHERE kind=? AND id=?").use { statement ->
@@ -152,17 +153,28 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
                 val old = get(doc.kind, doc.id)
                 if (old != null && old.data == doc.data && old.deleted == doc.deleted) old else persist(doc)
             }
-            healthEntries?.let { health.saveEntries(it, replace) }
+            healthEntries?.let { health.saveEntries(it, replace); importWatchActivities() }
             saved
         }
     }
 
     @Synchronized fun healthImport(request: HealthImportRequest): HealthImportResult {
         health.validateImport(request)
-        return transaction { health.saveImport(request) }
+        return transaction {
+            health.saveImport(request).also {
+                if (request.dataset == HealthDataset.activity && it.accepted > 0) importWatchActivities(request.records)
+            }
+        }
     }
     @Synchronized fun healthStatus(): HealthStatus = health.status()
-    @Synchronized fun healthDays(from: java.time.LocalDate, to: java.time.LocalDate): HealthDaysResponse = health.days(from, to)
+    @Synchronized fun healthDays(from: java.time.LocalDate, to: java.time.LocalDate, energy: Boolean = false): HealthDaysResponse {
+        val result = health.days(from, to)
+        if (!energy) return result
+        return result.copy(days = result.days.map { day ->
+            if (day.calorieMinutesKcal == null && day.stepCaloriesKcal == null) day
+            else day.copy(basalKcal = basalAt(java.time.LocalDate.parse(day.localDate)).kcal)
+        })
+    }
     @Synchronized fun healthRecords(date: java.time.LocalDate, dataset: HealthDataset, cursor: String?): HealthRecordsPage =
         health.records(date, dataset, cursor)
     @Synchronized fun exportBackup(
@@ -180,6 +192,52 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
     @Synchronized fun collectionState(request: HealthCollectionStateRequest): HealthCollectionState = health.updateCollection(request)
     @Synchronized fun healthManifest(scope: String = "complete"): HealthBackupManifest = health.manifest(scope)
     @Synchronized fun allHealthRecords(): Sequence<HealthBackupEntry> = health.allRecords()
+    /** 只补没有用户运动实绩的日期。同日多场可分批抵达；编辑或删除过的来源不重放。 */
+    private fun importWatchActivities(records: List<HealthRecord>? = null) {
+        val occupiedDates = hashSetOf<String>()
+        val knownSources = hashSetOf<String>()
+        for (doc in list(Kind.activity, includeDeleted = true)) {
+            val activity = doc.value<ActivityRecord>()
+            if (activity.isXiaomiAutoProjection()) continue
+            activity.sourceId?.let(knownSources::add)
+            if (!doc.deleted && !activity.id.startsWith("watch-")) occupiedDates += activity.localDate
+        }
+        for (doc in list(Kind.session)) {
+            val session = doc.value<Session>()
+            if (session.results.isNotEmpty()) occupiedDates += sessionDate(session).toString()
+        }
+        fun add(row: HealthRecord) {
+            if (row.localDate in occupiedDates) return
+            val source = "misports:activities:${row.sourceId}"
+            if (source in knownSources) return
+            val p = row.decodePayload<ActivityPayload>()
+            val duration = p.durationSeconds?.toLong() ?: (p.endAt - p.startAt) / 1000L
+            if (duration !in 600L..Int.MAX_VALUE.toLong() || !isNonStrengthSport(p)) return
+            val id = watchId(source)
+            if (get(Kind.activity, id) != null) return
+            val activity = ActivityRecord(id, activityLabel(p.sportKey), row.localDate, duration.toInt(),
+                p.distanceMeters?.takeIf { it > 0 }, sourceId = source, startedAt = p.startAt, endedAt = p.endAt)
+            persist(document(Kind.activity, id, activity))
+            knownSources += source
+        }
+        if (records != null) records.forEach(::add)
+        else connection.createStatement().use { st ->
+            st.executeQuery("SELECT source_id,local_date,measured_at,payload FROM health_records WHERE dataset='activity'").use { rows ->
+                while (rows.next()) add(HealthRecord(rows.getString(1), rows.getString(2), rows.getLong(3),
+                    wireJson.decodeFromString<kotlinx.serialization.json.JsonObject>(rows.getString(4))))
+            }
+        }
+    }
+
+    private fun watchId(source: String) = "watch-" + java.util.UUID.nameUUIDFromBytes(source.toByteArray(Charsets.UTF_8))
+
+    private fun isNonStrengthSport(p: ActivityPayload): Boolean {
+        val key = p.sportKey.lowercase()
+        if (key in setOf("workout", "free_training", "freestyle", "fitness", "other", "unknown")) return false
+        return listOf(key, p.sportCategory.orEmpty().lowercase()).none { tag ->
+            listOf("strength", "weightlift", "weight_lift", "weight_train", "bodybuilding", "resistance_train", "力量", "举重").any(tag::contains)
+        }
+    }
 
     @Synchronized fun backup(): Backup = Backup(
         documents = list(includeDeleted = true), exportedAt = System.currentTimeMillis(),
@@ -206,6 +264,14 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
     private fun revision(): Long = connection.createStatement().use { statement -> statement.executeQuery("SELECT value FROM revision_clock WHERE id=1").use { it.next(); it.getLong(1) } }
 
     private fun persist(doc: Document): Document {
+        // 同一场运动的显式导入优先于早前的自动补录。
+        if (doc.kind == Kind.activity && !doc.deleted) {
+            val activity = doc.value<ActivityRecord>()
+            if (!activity.isXiaomiAutoProjection()) activity.sourceId?.let { source ->
+                val id = watchId(source)
+                if (doc.id != id) get(Kind.activity, id)?.takeUnless { it.deleted }?.let { persist(it.copy(deleted = true)) }
+            }
+        }
         val next = maxOf(revision() + 1, System.currentTimeMillis())
         connection.prepareStatement("UPDATE revision_clock SET value=? WHERE id=1").use { it.setLong(1, next); it.executeUpdate() }
         val saved = doc.copy(revision = next)

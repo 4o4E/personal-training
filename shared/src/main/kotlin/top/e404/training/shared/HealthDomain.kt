@@ -95,8 +95,28 @@ inline fun <reified T> HealthRecord.decodePayload(json: Json = wireJson): T = js
     val restingHeartRateBpm: Int? = null,
     val sleepSessions: Int? = null,
     val bodyMeasurements: Int? = null,
-    val activities: Int? = null
+    val activities: Int? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val basalKcal: Double? = null
 )
+
+/** 场次热量已含在活动消耗内。分钟与计步热量是替代来源，不相加。 */
+fun HealthDaySummary.estimatedTotalKcal(): Double? =
+    basalKcal?.let { basal -> (calorieMinutesKcal ?: stepCaloriesKcal)?.let { basal + it } }
+
+fun activityLabel(key: String): String = when (key) {
+    "badminton" -> "羽毛球"
+    "swimming" -> "游泳"
+    "open_water_swimming" -> "开放水域游泳"
+    "pool_swimming" -> "泳池游泳"
+    "outdoor_running" -> "户外跑步"
+    "indoor_running", "treadmill" -> "室内跑步"
+    "outdoor_walking" -> "户外步行"
+    "hiking" -> "徒步"
+    "outdoor_cycling" -> "户外骑行"
+    else -> key
+}
 
 @Serializable data class HealthDaysResponse(
     val days: List<HealthDaySummary>,

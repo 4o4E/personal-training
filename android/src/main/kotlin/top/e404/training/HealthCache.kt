@@ -16,7 +16,6 @@ data class HealthUiState(
     val summary: HealthDaySummary? = null,
     val recordsByDataset: Map<HealthDataset, List<HealthRecord>> = emptyMap(),
     val detailStateByDataset: Map<HealthDataset, HealthDetailCacheState> = emptyMap(),
-    val basalByDate: Map<String, top.e404.training.shared.BasalMeasurement> = emptyMap(),
     val healthStatus: HealthStatus? = null,
     val collectionRequesting: Boolean = false,
     val healthError: String? = null,

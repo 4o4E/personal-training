@@ -114,7 +114,6 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
             }
         }
     }
-    fun refreshBasal(date: java.time.LocalDate) = healthAction { repository.refreshBasal(date) }
     fun refreshHealthDays(from: java.time.LocalDate, to: java.time.LocalDate) =
         healthAction { repository.refreshHealthDays(from, to) }
     fun requestCollection() {
@@ -269,14 +268,11 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
     }
     fun addSessionExercise(sessionId: String, item: PlanItem, exercise: Exercise, position: Int) = action {
         repository.updateSession(sessionId) { session, timer ->
-            require(session.status == "active" || session.status == "completed") { "仅可在当天训练中添加动作" }
+            require(session.status == "active") { "请先继续训练" }
             require(session.localDate == java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()) { "仅可添加到当天训练" }
             val items = session.items.toMutableList().apply { add(position.coerceIn(0, size), item) }
             val exercises = if (session.exercises.any { it.id == exercise.id }) session.exercises else session.exercises + exercise
-            val continuing = session.status == "completed"
-            session.copy(items = items, exercises = exercises,
-                status = if (continuing) "active" else session.status,
-                endedAt = if (continuing) null else session.endedAt) to timer
+            session.copy(items = items, exercises = exercises) to timer
         }
     }
     /** 已完成组保留原动作；仅未完成组交给新动作，开始时计划不变。 */

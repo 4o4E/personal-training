@@ -109,7 +109,8 @@ fun Application.trainingApplication(
                 get("/health/days") {
                     val from = LocalDate.parse(requireNotNull(call.request.queryParameters["from"]) { "缺少from日期" })
                     val to = LocalDate.parse(requireNotNull(call.request.queryParameters["to"]) { "缺少to日期" })
-                    call.respond(withContext(Dispatchers.IO) { store.healthDays(from, to) })
+                    val energy = call.request.queryParameters["energy"] == "true"
+                    call.respond(withContext(Dispatchers.IO) { store.healthDays(from, to, energy) })
                 }
                 get("/health/records") {
                     val date = LocalDate.parse(requireNotNull(call.request.queryParameters["date"]) { "缺少date日期" })

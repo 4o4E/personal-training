@@ -128,7 +128,7 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
         InfoCard(if (current.type == "rest") "组间休息" else "动作计时") {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(current.displayText(now), modifier = Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
-                TextButton(onClick = { viewModel.endRestTimer(current) }) { Text(if (current.type == "rest") "结束休息" else "结束计时") }
+                TextButton(onClick = { viewModel.endRestTimer(current) }) { Text(if (current.type == "rest") "停止休息" else "结束计时") }
             }
         }
     }

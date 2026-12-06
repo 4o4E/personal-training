@@ -6,7 +6,7 @@ import java.time.LocalDate
 
 val wireJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 
-enum class Kind { muscle, media, exercise, gym, equipment, program, plan, session, arrangement, activity, diet }
+enum class Kind { muscle, media, exercise, gym, equipment, program, plan, session, arrangement, activity }
 const val BUSINESS_FORMAT = 7
 val exerciseTypes = setOf("strength", "stretch", "warmup")
 const val SOURCE_UNKNOWN_EQUIPMENT_TAG = "source_unknown"
@@ -135,10 +135,6 @@ class ImportConflict(message: String) : IllegalArgumentException(message)
     val durationSeconds: Int? = null, val distanceMeters: Double? = null,
     val notes: String = "", val sourceId: String? = null,
     val startedAt: Long? = null, val endedAt: Long? = null
-)
-@Serializable data class DietEntry(
-    val id: String, val localDate: String, val recordedAt: Long, val text: String = "",
-    val mediaIds: List<String> = emptyList(), val caloriesKcal: Double? = null, val notes: String = ""
 )
 /** 旧自动投影同时使用专用ID和小米来源；明确导入的用户活动可共享来源，不能仅按来源过滤。 */
 fun ActivityRecord.isXiaomiAutoProjection(): Boolean =
@@ -540,14 +536,13 @@ fun validateDocument(
             Kind.program -> plans().any { it.programId == doc.id } || arrangements.any { it.programId == doc.id || doc.id in it.selectedPlans || doc.id in it.nextOverrides }
             Kind.exercise -> (plans().asSequence().map { it.items } + starts.asSequence().map { it.items }).any { items -> items.any { it.exerciseId == doc.id } }
             Kind.media -> list(Kind.exercise).any { doc.id in it.value<Exercise>().mediaIds } ||
-                list(Kind.diet).any { doc.id in it.value<DietEntry>().mediaIds } ||
                 list(Kind.equipment).any { it.value<Equipment>().mediaId == doc.id } ||
                 list(Kind.session).any { s -> s.value<Session>().exercises.any { doc.id in it.mediaIds } }
             Kind.muscle -> list(Kind.exercise).any { e -> e.value<Exercise>().let { doc.id in it.muscles || doc.id in it.secondaryMuscles } } ||
                 list(Kind.program).any { p -> p.value<Program>().slots.any { doc.id in it.muscles } } ||
                 list(Kind.session).any { s -> s.value<Session>().exercises.any { doc.id in it.muscles || doc.id in it.secondaryMuscles } }
             Kind.plan -> arrangements.any { arrangement -> arrangement.selectedPlans.values.any { doc.id in it.values } }
-            Kind.session, Kind.arrangement, Kind.activity, Kind.diet -> false
+            Kind.session, Kind.arrangement, Kind.activity -> false
         }
         require(!inUse) { "该资料仍被计划、器械、安排或训练记录使用，请先解除关联" }
         return
@@ -630,17 +625,6 @@ fun validateDocument(
                 require(p.sets.isNotEmpty()) { "计划动作至少需要一组" }
                 p.sets.forEach(::checkTarget)
                 p.equipmentId?.let { id -> ref(Kind.equipment, id) }
-            }
-        }.id
-        Kind.diet -> doc.value<DietEntry>().also { entry ->
-            require(entry.localDate == java.time.Instant.ofEpochMilli(entry.recordedAt).atOffset(java.time.ZoneOffset.ofHours(8)).toLocalDate().toString()) { "饮食日期与记录时间不一致" }
-            require(entry.text.isNotBlank() || entry.mediaIds.isNotEmpty()) { "请填写饮食说明或添加照片" }
-            require(entry.caloriesKcal == null || entry.caloriesKcal.isFinite() && entry.caloriesKcal >= 0) { "热量必须是非负有限数值" }
-            require(entry.mediaIds.distinct().size == entry.mediaIds.size) { "饮食照片不能重复" }
-            entry.mediaIds.forEach { id ->
-                ref(Kind.media, id)
-                val media = lookup(Kind.media, id)!!.value<Media>()
-                require(media.mimeType.startsWith("image/") && media.sourceUrl.isEmpty()) { "请选择已保存的饮食照片" }
             }
         }.id
         Kind.activity -> doc.value<ActivityRecord>().also { activity ->

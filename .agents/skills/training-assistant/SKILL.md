@@ -24,9 +24,6 @@ python scripts/training.py list muscle
 python scripts/training.py list activity
 python scripts/training.py get activity <活动ID>
 python scripts/training.py get plan <计划ID>
-python scripts/training.py list diet
-python scripts/training.py get diet <饮食ID>
-python scripts/training.py put diet <饮食ID> --file <保留原revision的完整Document.json>
 python scripts/training.py next <分化方案ID>
 python scripts/training.py recommend --type strength --muscles <部位ID列表> --gym <健身房ID>
 python scripts/training.py recommend --type stretch --exercises <训练动作ID列表> --gym <健身房ID>
@@ -39,7 +36,6 @@ python scripts/training.py put activity <活动ID> --file <资料JSON> --base-re
 ```
 
 上述尖括号是命令参数说明，执行时必须替换为实际查询得到的值。新资料使用独立 UUID 和 `baseRevision = 0`。编辑已有资料保留 `get` 取得的完整 Document 及其 `revision`，只修改 `data`；完整 Document 文件可以省略 `--base-revision`，工具会使用文件中原有的修订号。
-饮食记录热量回填仅修改 `data.caloriesKcal`，保留原资料与图片引用；未知为 `null`，明确零摄入才填 0。图片和饮食不走按日期分享包。
 当前方案、循环计划选择与手动下次选择是业务文档 `arrangement/current`，不是设备偏好。其 `data` 字段为 `{"id":"current","programId":"方案ID或null","selectedPlans":{"方案ID":{"slotId":"planId"}},"nextOverrides":{"方案ID":{"id":"稳定选择ID","slotId":"slotId"}}}`。用 `get arrangement current` 读取当前 revision，修改时只更新 `data` 并按该 revision 提交；新安排的 `baseRevision` 为 0。下次手动选择完成后由实际完成的 Session 消费；取消不消费，不应因取消手动清除选择。
 
 
@@ -88,10 +84,10 @@ python scripts/training.py health-records --date 2026-10-27 --dataset heartRate 
 ```
 
 仅在用户明确要求时执行`python scripts/training.py health-collect`；它对`/v1/health/collection/request`发送无请求体的POST，不会自动下载所有健康明细。
-健康运动摘要应仅按只读健康记录分析；不得把采集摘要或自动投影当作用户手动运动，也不得因此创建或更新 `activity` 文档。用户运动日历只依据明确手动录入或明确导入的活动。历史自动投影仅当活动ID以`xiaomi-`开头且`sourceId`以`misports:activities:`开头时才从用户运动视图排除；不要仅按sourceId前缀过滤，明确导入的`activity-misports-20261017-walking`及手动UUID须保留。健康来源记录仍保留且只读，不删除、不改写。
+小米运动摘要保持只读。后端只在空白日补录满 10 分钟的非力量运动，按来源去重；助手无需重复录入。日历同时包含用户录入、显式导入和符合条件的设备运动，不能将设备运动说成手动记录。旧隐藏投影同时以 `xiaomi-` 开头且拥有 `misports:activities:` 来源，不能只凭来源前缀排除运动。
 - 按日期范围读取 `GET /v1/health/days?from=YYYY-MM-DD&to=YYYY-MM-DD`，两端日期包含在内；查看真实明细使用 `GET /v1/health/records?date=YYYY-MM-DD&dataset=steps&cursor=...`。数据集仅为 `steps`、`calories`、`heartRate`、`restingHeartRate`、`sleep`、`body`、`activity`。详情页固定最多500条，按返回的 `nextCursor` 续读；只有同一日期修订下所有分页完成才算完整，未取到数据不等于没有记录。
 - 分析运动期间心率时，以 `source=xiaomi_workout`、`sampleType=active` 的真实运动采样及其时间为准，按运动起止筛选；日常稀疏采样不能代表完整运动曲线。心率明细可能包含数千条，须读取全部分页后再判断覆盖范围。
-- 只有使用实际归一化来源批次时才调用`POST /v1/health/import`，请求体为`{dataset, records}`；每条记录为`{sourceId, localDate, measuredAt, payload}`，响应包含实际`accepted`、`unchanged`与`revisionByDate`。同一数据重试必须保持自然来源键不变以实现幂等。健康活动摘要是只读健康事实；通过健康接口导入摘要不得自动创建或更新`activity`文档。保留源字段、缺失值与原单位，时间戳为epoch毫秒、日期为UTC+8；睡眠`asleepMinutes`、`awakeMinutes`，活动`durationSeconds`、`mainPosture`均可能为空，`mainPosture`保留源整数编码；不能构造样例健康记录或填充缺失测量。
+- 只有使用实际归一化来源批次时才调用 `POST /v1/health/import`。请求体为 `{dataset, records}`，每条记录为 `{sourceId, localDate, measuredAt, payload}`，响应包含 `accepted`、`unchanged` 与 `revisionByDate`。重试保持来源键不变。保留原单位、缺失值及原始编码，时间戳为 epoch 毫秒、日期为 UTC+8；`asleepMinutes`、`awakeMinutes`、`durationSeconds`、`mainPosture` 都可空。不能构造样例健康记录或填充缺失测量。
 - 通过 `GET /v1/export` 获取后端完整资料；清单位于 `data.json.healthManifest`，其 `scope`、`coveredDates`、`datasets`、`recordCount` 描述范围；健康明细逐行位于 `health.jsonl`，每行 `{dataset,record}`，其中record为 `{sourceId,localDate,measuredAt,payload}`。只有 `scope=complete` 才是完整健康备份。完整资料在线通过 `POST /v1/import?replace=false` 恢复；不同内容返回冲突且不修改。仅用户明确选择覆盖已有差异时才用 `replace=true`。手机本机ZIP的 `scope=cache` 只包含已下载缓存范围，不代表后端完整备份。
 
 服务器采集只在已配置持久状态、种子副本和token文件后运行；定时器与服务器重试使用同一串行任务，不在个人电脑另开自动采集。

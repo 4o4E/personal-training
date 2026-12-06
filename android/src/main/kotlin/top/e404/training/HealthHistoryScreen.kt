@@ -30,6 +30,7 @@ import top.e404.training.shared.RestingHeartRatePayload
 import top.e404.training.shared.SleepPayload
 import top.e404.training.shared.StepsPayload
 import top.e404.training.shared.decodePayload
+import top.e404.training.shared.activityLabel
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -312,12 +313,6 @@ private fun activityText(payload: ActivityPayload, zone: ZoneId): String = build
     payload.extra?.let { addAll(it.displayExtra(activityExtraLabels, emptySet(), "其他运动指标")) }
 }.joinToString(" · ")
 
-private fun activityLabel(key: String): String = when (key) {
-    "pool_swimming" -> "泳池游泳"
-    "outdoor_running" -> "户外跑步"
-    "outdoor_walking" -> "户外步行"
-    else -> key
-}
 
 private fun sampleTypeLabel(type: String) = when (type) {
     "active" -> "主动采样"

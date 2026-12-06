@@ -137,6 +137,31 @@ class RoundFlowDeviceTest {
         click("完成本次训练", "结束本次训练")
         click("确认", "确认完成，查看训练记录")
         waitText("继续训练")
+        compose.onNodeWithText("添加动作").assertDoesNotExist()
+        compose.onNodeWithContentDescription("修改实际记录").assertDoesNotExist()
+        compose.onNodeWithText("饮食热量").assertDoesNotExist()
+        val todayDoc = app.repository.data.value.records(Kind.session).single()
+        val finished = todayDoc.value<Session>()
+        val yesterday = java.time.LocalDate.parse(finished.localDate).minusDays(1)
+        val past = finished.copy(id = dailySessionId(yesterday), localDate = yesterday.toString(),
+            startedAt = finished.startedAt?.minus(86_400_000L), endedAt = finished.endedAt?.minus(86_400_000L),
+            results = finished.results.map { it.copy(completedAt = it.completedAt?.minus(86_400_000L)) }, sourceRecords = emptyList())
+        val pastDoc = document(Kind.session, past.id, past)
+        kotlinx.coroutines.runBlocking { app.repository.save(pastDoc, pastDoc) }
+        tap(compose.onNodeWithContentDescription("打开菜单"), "从菜单打开运动记录")
+        click("运动记录")
+        waitText("估算总消耗（kcal）")
+        tap(compose.onNodeWithContentDescription(yesterday.toString()), "查看往日训练")
+        click("继续训练")
+        waitText("$yesterday 继续训练")
+        compose.onNodeWithText("训练反馈（可空）").performScrollTo().performTextReplacement("昨日补记")
+        click("保存")
+        compose.waitUntil(5000) { app.repository.data.value.record(Kind.session, past.id)?.value<Session>()?.notes == "昨日补记" }
+        assertTrue(app.repository.data.value.record(Kind.session, finished.id)?.value<Session>() == finished)
+        waitText("继续训练")
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        click("返回")
+        waitText("继续训练")
         Thread.sleep(1000)
 
         tap(compose.onNodeWithContentDescription("打开菜单"), "打开菜单")

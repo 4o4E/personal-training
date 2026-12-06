@@ -14,6 +14,8 @@ import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.HttpTimeoutConfig
+import io.ktor.client.plugins.timeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -189,7 +191,8 @@ class TrainingRepository(
     private val _workoutDeadline = MutableStateFlow<Long?>(null)
     internal val workoutDeadline: StateFlow<Long?> = _workoutDeadline
     private val mediaDirectory = File(context.filesDir, "media").also { check(it.exists() || it.mkdirs()) }
-    private val mediaDownloadMutex = Mutex()
+    private class DownloadSlot(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private val downloads = mutableMapOf<String, DownloadSlot>()
     private val smartWorkoutCatalog by lazy {
         SmartWorkoutCatalog.load { name -> context.assets.open(name).bufferedReader().use { it.readText() } }
     }
@@ -808,6 +811,7 @@ class TrainingRepository(
                 saved != null -> saved
                 else -> requireNotNull(prepared) { "训练不存在" }
             }
+            require(current.status == "active") { "请先继续训练" }
             val currentTimer = _timer.value
             val sessionTimer = currentTimer?.takeIf { it.sessionId == id }
             val operationAt = System.currentTimeMillis()
@@ -815,12 +819,9 @@ class TrainingRepository(
             val timer = if (sessionTimer != null) requestedTimer else requestedTimer ?: currentTimer
             val began = requested.results.size > current.results.size ||
                 requestedTimer != null && requestedTimer != sessionTimer
-            val started = if (began && requested.snapshot != null && requested.startedAt == null)
+            val next = if (began && requested.snapshot != null && requested.startedAt == null)
                 requested.copy(startedAt = operationAt)
             else requested
-            val next = if (saved != null && saved.status != "active" && began)
-                started.copy(status = "active", endedAt = null)
-            else started
             val persistExisting = saved != null &&
                 (saved.status == "active" || saved.results.isNotEmpty() || sessionTimer != null)
             val shouldPersist = persistExisting || began
@@ -856,18 +857,6 @@ class TrainingRepository(
         }
         if (persisted) enqueueSync()
     }
-    /** 已完成训练仅允许修改反馈或明确的一组实际读数，不暴露会话级任意变换。 */
-    suspend fun updateCompletedNotes(sessionId: String, notes: String) = withContext(Dispatchers.IO) {
-        initialize()
-        gate.withLock {
-            val original = requireNotNull(lookup(Kind.session, sessionId)) { "训练不存在" }
-            require(!original.deleted) { "训练记录不存在" }
-            val current = original.value<Session>()
-            require(current.status == "completed") { "仅可修改已完成的训练" }
-            saveCompletedSession(original, current.copy(notes = notes))
-        }
-        enqueueSync()
-    }
     suspend fun updateCompletedResult(
         sessionId: String, itemId: String, setIndex: Int,
         reps: Int?, seconds: Int?, load: Load?, segments: List<SetSegment>? = null
@@ -877,7 +866,7 @@ class TrainingRepository(
             val original = requireNotNull(lookup(Kind.session, sessionId)) { "训练不存在" }
             require(!original.deleted) { "训练记录不存在" }
             val current = original.value<Session>()
-            require(current.status == "active" || current.status == "completed") { "只能修改进行中或已完成训练的实际组" }
+            require(current.status == "active") { "请先继续训练" }
             val resultIndex = current.results.indexOfFirst { it.itemId == itemId && it.setIndex == setIndex }
             require(resultIndex >= 0) { "完成组不存在" }
             val oldResult = current.results[resultIndex]
@@ -898,23 +887,11 @@ class TrainingRepository(
                 oldResult.copy(reps = totalReps, segments = updatedSegments)
             } else oldResult.copy(reps = reps, seconds = seconds, load = load)
             val revised = current.copy(results = current.results.toMutableList().apply { set(resultIndex, updatedResult) })
-            if (current.status == "active") {
-                val now = System.currentTimeMillis()
-                persistSession(revised, _timer.value, now.takeIf { revised != current })
-                reconcileWorkoutDeadlineLocked(now)
-            } else {
-                saveCompletedSession(original, revised)
-            }
+            val now = System.currentTimeMillis()
+            persistSession(revised, _timer.value, now.takeIf { revised != current })
+            reconcileWorkoutDeadlineLocked(now)
         }
         enqueueSync()
-    }
-    private suspend fun saveCompletedSession(original: Document, revised: Session) {
-        val doc = document(Kind.session, original.id, revised)
-        validateDocument(doc, ::list, ::lookup)
-        val old = cache.getValue(doc.key())
-        val entry = Cached(doc.copy(revision = old.document.revision), true, old.remote)
-        database.withTransaction { dao.put(entry.row()) }
-        install(listOf(entry))
     }
     suspend fun appendSessionSet(sessionId: String, itemId: String) = withContext(Dispatchers.IO) {
         updateSession(sessionId) { session, timer ->
@@ -1317,24 +1294,11 @@ class TrainingRepository(
         }
     }
 
-    suspend fun refreshBasal(date: LocalDate) = withContext(Dispatchers.IO) {
-        val day = date.toString()
-        val key = "diet-basal/$day"
-        fun display(value: BasalMeasurement) = _data.update { it.copy(health = it.health.copy(basalByDate = it.health.basalByDate + (day to value))) }
-        dao.value(key)?.let { display(wireJson.decodeFromString<BasalMeasurement>(it)) }
-        val connection = vault.load()
-        if (connection.configured) {
-            val response = client.get("${connection.url}/v1/health/basal") { bearerAuth(connection.token); url { parameters.append("date", day) } }
-            requireSuccess(response)
-            val value = response.body<BasalMeasurement>()
-            dao.putValue(LocalValue(key, wireJson.encodeToString(value))); display(value)
-        }
-    }
 
     private suspend fun fetchHealthDays(connection: BackendConnection, from: LocalDate, to: LocalDate): HealthDaysResponse {
         val response = client.get("${connection.url}/v1/health/days") {
             bearerAuth(connection.token)
-            url { parameters.append("from", from.toString()); parameters.append("to", to.toString()) }
+            url { parameters.append("from", from.toString()); parameters.append("to", to.toString()); parameters.append("energy", "true") }
         }
         requireSuccess(response)
         return response.body()
@@ -1436,24 +1400,8 @@ class TrainingRepository(
             .digest(url.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
         val extension = if (video) ".mp4" else ".image"
         val file = File(mediaDirectory, "external-$digest$extension")
-        if (file.isFile && file.length() > 0L) return@withContext file
-        mediaDownloadMutex.withLock {
-            if (file.isFile && file.length() > 0L) return@withLock file
-            val temporary = File(mediaDirectory, "${file.name}.${UUID.randomUUID()}.part")
-            try {
-                client.prepareGet(url).execute { response ->
-                    requireSuccess(response)
-                    response.bodyAsChannel().toInputStream().use { input ->
-                        temporary.outputStream().use { output -> input.copyTo(output) }
-                    }
-                }
-                check(temporary.isFile && temporary.length() > 0L) { "素材下载为空" }
-                Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                file
-            } finally {
-                temporary.delete()
-            }
-        }
+        downloadOnce(url, file)
+        file
     }
 
 
@@ -1659,9 +1607,7 @@ class TrainingRepository(
         if (!hasMedia(media.fileName)) {
             if (isBundledMedia(media) && media.sourceUrl.isNotBlank()) {
                 require(validId(media.fileName)) { "素材文件名不正确" }
-                mediaDownloadMutex.withLock {
-                    if (!hasMedia(media.fileName)) downloadDirect(media.sourceUrl, File(mediaDirectory, media.fileName))
-                }
+                downloadOnce(media.sourceUrl, File(mediaDirectory, media.fileName))
             } else {
                 val connection = vault.load()
                 require(connection.configured) { "下载自建图解需要配置后端地址和 token" }
@@ -1669,13 +1615,31 @@ class TrainingRepository(
             }
         }
     }
-    private suspend fun downloadDirect(url: String, file: File) {
+    /** 只有相同文件的读取者相互等待，最后一个读取者退出后回收锁。 */
+    private suspend fun downloadOnce(url: String, file: File, token: String? = null) {
+        if (file.isFile && file.length() > 0) return
+        val slot = synchronized(downloads) { downloads.getOrPut(file.name) { DownloadSlot() }.also { it.users++ } }
+        try {
+            slot.mutex.withLock {
+                if (!file.isFile || file.length() == 0L) downloadFile(url, file, token)
+            }
+        } finally {
+            synchronized(downloads) { if (--slot.users == 0) downloads.remove(file.name) }
+        }
+    }
+
+    private suspend fun downloadFile(url: String, file: File, token: String?) {
         val uri = Uri.parse(url)
         require((uri.scheme == "https" || uri.scheme == "http") && !uri.host.isNullOrBlank()) { "素材网址无效" }
         val temporary = File(mediaDirectory, "${file.name}.${UUID.randomUUID()}.part")
         try {
-            client.prepareGet(url).execute { response ->
-                requireSuccess(response)
+            client.prepareGet(url) {
+                if (token != null) bearerAuth(token)
+                // 慢网仍在传输时不因总时长中断；连接或连续无数据仍有超时。
+                timeout { requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS; socketTimeoutMillis = 30_000 }
+            }.execute { response ->
+                if (token != null) requireSuccess(response)
+                else check(response.status.value in 200..299) { "素材来源返回 HTTP ${response.status.value}" }
                 response.bodyAsChannel().toInputStream().use { input ->
                     temporary.outputStream().use { output -> input.copyTo(output) }
                 }
@@ -1688,26 +1652,8 @@ class TrainingRepository(
     }
     private suspend fun downloadMedia(media: Media, connection: BackendConnection) {
         require(validId(media.fileName)) { "素材文件名不正确" }
-        mediaDownloadMutex.withLock {
-            if (hasMedia(media.fileName)) return
-            require(connection.configured) { "下载自建图解需要配置后端地址和 token" }
-            val file = File(mediaDirectory, media.fileName)
-            val temporary = File(mediaDirectory, "${media.fileName}.${UUID.randomUUID()}.part")
-            try {
-                client.prepareGet("${connection.url}/v1/files/${media.fileName}") {
-                    bearerAuth(connection.token)
-                }.execute { response ->
-                    requireSuccess(response)
-                    response.bodyAsChannel().toInputStream().use { input ->
-                        temporary.outputStream().use { output -> input.copyTo(output) }
-                    }
-                }
-                check(temporary.isFile && temporary.length() > 0L) { "素材下载为空" }
-                Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } finally {
-                temporary.delete()
-            }
-        }
+        require(connection.configured) { "下载自建图解需要配置后端地址和 token" }
+        downloadOnce("${connection.url}/v1/files/${media.fileName}", File(mediaDirectory, media.fileName), connection.token)
     }
     private fun openMedia(name: String): InputStream? = File(mediaDirectory, name).takeIf { it.isFile }?.inputStream()
 
@@ -1732,46 +1678,6 @@ class TrainingRepository(
         item
     }
 
-    private fun storeMealPhoto(uri: Uri): Media {
-        val id = UUID.randomUUID().toString()
-        val temporary = File(mediaDirectory, "$id.part")
-        try {
-            requireNotNull(context.contentResolver.openInputStream(uri)) { "无法读取饮食照片" }.use { input ->
-                temporary.outputStream().use { input.copyTo(it) }
-            }
-            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            android.graphics.BitmapFactory.decodeFile(temporary.path, bounds)
-            val mime = bounds.outMimeType
-            val extension = requireNotNull(photoExtensions[mime]) { "此设备无法读取选中的照片格式" }
-            require(bounds.outWidth > 0 && bounds.outHeight > 0) { "照片资料不完整" }
-            val photo = Media(id, "饮食照片", "$id.$extension", mime, "用户图片")
-            Files.move(temporary.toPath(), File(mediaDirectory, photo.fileName).toPath(), StandardCopyOption.ATOMIC_MOVE)
-            return photo
-        } finally { temporary.delete() }
-    }
-
-    /** A failed multi-photo import must not sync a partial meal or orphan photos. */
-    suspend fun saveMeal(entry: DietEntry, uris: List<Uri>, original: Document) = withContext(Dispatchers.IO) {
-        initialize()
-        val photos = mutableListOf<Media>()
-        var committed = false
-        try {
-            for (uri in uris) photos += storeMealPhoto(uri)
-            val images = photos.map { document(Kind.media, it.id, it) }
-            val meal = document(Kind.diet, entry.id, entry.copy(mediaIds = entry.mediaIds + photos.map { it.id }))
-            gate.withLock {
-                val added = images.associateBy { it.id }
-                validateDocument(meal, ::list, { kind, id -> if (kind == Kind.media) added[id] ?: lookup(kind, id) else lookup(kind, id) })
-                val old = cache[meal.key()]
-                val base = if (old != null && old.document.data == original.data && !old.document.deleted) old.document.revision else original.revision
-                val entries = images.map { Cached(it, true) } + Cached(meal.copy(revision = base), true, old?.remote ?: old?.document?.takeIf { it.revision != base })
-                database.withTransaction { dao.putAll(entries.map { it.row() }) }
-                committed = true
-                install(entries)
-            }
-        } finally { if (!committed) photos.forEach { File(mediaDirectory, it.fileName).delete() } }
-        enqueueSync()
-    }
 
     suspend fun export(output: OutputStream) = withContext(Dispatchers.IO) {
         initialize()
