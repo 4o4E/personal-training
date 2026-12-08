@@ -16,7 +16,8 @@ import top.e404.training.shared.wireJson
     val timerRingtoneUri: String? = "",
     val restAlertSeconds: Int = 0,
     val weightSteps: Map<String, Double> = emptyMap(),
-    val missingEquipment: Set<String> = emptySet()
+    val missingEquipment: Set<String> = emptySet(),
+    val backgroundSettingsVisited: Boolean = false
 )
 
 internal fun weightStepKey(exerciseId: String, equipmentId: String?, unit: String): String =
@@ -33,6 +34,7 @@ class AppPreferences(context: Context) {
         mutable.value = value
     }
     fun appearance(value: Appearance) = save(mutable.value.copy(appearance = value))
+    fun visitedBackgroundSettings() = save(mutable.value.copy(backgroundSettingsVisited = true))
     fun finishGuide(status: String) = save(mutable.value.copy(guide = status))
     fun legacySelection(): Pair<String?, Map<String, Map<String, String>>> =
         mutable.value.programId to mutable.value.slotPlans

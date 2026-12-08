@@ -7,10 +7,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -45,10 +47,9 @@ internal data class AppRelease(val version: String, val versionCode: Int, val ap
 private data class DownloadProgress(val fraction: Float?, val ready: Boolean)
 
 /** 更新只使用公开 Release；不访问训练资料，也不携带后端 token。系统下载独立于设置页面生命周期。 */
-private class AppUpdater(private val context: Context) {
+private class AppUpdater(private val context: Context, private val repository: String) {
     private val preferences = context.getSharedPreferences("application-update", Context.MODE_PRIVATE)
     private val downloads = context.getSystemService(DownloadManager::class.java)
-    private val repository = "https://github.com/4o4E/personal-training"
     private val downloadId: Long get() = preferences.getLong("download", -1)
 
     private fun get(url: String): String {
@@ -62,8 +63,8 @@ private class AppUpdater(private val context: Context) {
         } finally { connection.disconnect() }
     }
 
-    fun checkRelease(): AppRelease {
-        val release = wireJson.parseToJsonElement(get("https://api.github.com/repos/4o4E/personal-training/releases/latest")).jsonObject
+    fun checkRelease(latestApi: String): AppRelease {
+        val release = wireJson.parseToJsonElement(get(latestApi)).jsonObject
         val asset = release.getValue("assets").jsonArray.single { it.jsonObject.getValue("name").jsonPrimitive.content == "update.json" }.jsonObject
         return wireJson.decodeFromString(get(asset.getValue("browser_download_url").jsonPrimitive.content))
     }
@@ -130,7 +131,10 @@ private class AppUpdater(private val context: Context) {
     }
 }
 
-internal class AppUpdateViewModel : ViewModel() {
+internal class AppUpdateViewModel(
+    private val repository: String = "https://github.com/4o4E/personal-training",
+    private val latestApi: String = "https://api.github.com/repos/4o4E/personal-training/releases/latest",
+) : ViewModel() {
     sealed interface Prompt {
         val release: AppRelease
         data class Offer(override val release: AppRelease, val error: String? = null) : Prompt
@@ -144,10 +148,11 @@ internal class AppUpdateViewModel : ViewModel() {
         private set
     var checking by mutableStateOf(false)
         private set
-    var status by mutableStateOf("打开应用时自动检查")
+    var latestVersion by mutableStateOf<String?>(null)
         private set
     private var foreground = false
     private var installJob: Job? = null
+    private var installOnResult = false
 
     fun onForeground(context: Context) {
         if (foreground) return
@@ -159,19 +164,24 @@ internal class AppUpdateViewModel : ViewModel() {
         foreground = false
     }
 
-    fun check(context: Context) {
-        if (checking || (prompt != null && prompt !is Prompt.Offer)) return
+    fun check(context: Context, oneClick: Boolean = false) {
+        if (prompt != null && prompt !is Prompt.Offer) return
+        if (oneClick) installOnResult = true
+        if (checking) return
         prompt = null
         checking = true
         viewModelScope.launch {
             try {
-                val latest = withContext(Dispatchers.IO) { AppUpdater(context).checkRelease() }
+                val latest = withContext(Dispatchers.IO) { AppUpdater(context, repository).checkRelease(latestApi) }
                 val candidate = latest.takeIf { it.versionCode > BuildConfig.VERSION_CODE }
-                status = if (candidate == null) "已是最新版本" else "发现新版本 ${candidate.version}"
-                prompt = candidate?.let { Prompt.Offer(it) }
+                latestVersion = latest.version
+                if (candidate == null) {
+                    if (installOnResult) Toast.makeText(context, "已是最新版本", Toast.LENGTH_SHORT).show()
+                } else if (installOnResult) startInstall(context, candidate)
+                else prompt = Prompt.Offer(candidate)
             } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { status = "检查失败：${error.message ?: "无法连接 GitHub"}" }
-            finally { checking = false }
+            catch (error: Exception) { Toast.makeText(context, "检查更新失败：${error.message ?: "无法连接 GitHub"}", Toast.LENGTH_SHORT).show() }
+            finally { checking = false; installOnResult = false }
         }
     }
 
@@ -187,12 +197,15 @@ internal class AppUpdateViewModel : ViewModel() {
     fun install(context: Context) {
         val offer = prompt as? Prompt.Offer ?: return
         if (checking) return
-        val release = offer.release
+        startInstall(context, offer.release)
+    }
+
+    private fun startInstall(context: Context, release: AppRelease) {
         prompt = Prompt.Downloading(release)
         val previous = installJob
         installJob = viewModelScope.launch {
             previous?.join()
-            val updater = AppUpdater(context)
+            val updater = AppUpdater(context, repository)
             try {
                 withContext(Dispatchers.IO) { updater.startOrReuseDownload(release) }
                 while (true) {
@@ -223,7 +236,7 @@ internal class AppUpdateViewModel : ViewModel() {
         try {
             if (context.packageManager.canRequestPackageInstalls()) {
                 prompt = handoff.copy(step = Step.Installer)
-                launch(AppUpdater(context).installerIntent(handoff.apk))
+                launch(AppUpdater(context, repository).installerIntent(handoff.apk))
             } else {
                 prompt = handoff.copy(step = Step.Permission)
                 launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
@@ -288,10 +301,12 @@ internal fun AppUpdatePrompt(updates: AppUpdateViewModel) {
 internal fun AppUpdateCard(updates: AppUpdateViewModel) {
     val context = LocalContext.current.applicationContext
     InfoCard("应用更新") {
-        Text("当前版本 ${BuildConfig.VERSION_NAME}")
-        Text(updates.status)
-        Button(enabled = !updates.checking && updates.prompt == null, onClick = { updates.check(context) }) {
-            Text(if (updates.checking) "正在检查" else "检查更新")
+        Text("当前版本 ${BuildConfig.VERSION_NAME}　最新版本 ${updates.latestVersion ?: "—"}")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = !updates.checking && updates.prompt == null, onClick = { updates.check(context) }) {
+                Text(if (updates.checking) "正在检查" else "检查更新")
+            }
+            Button(enabled = updates.prompt == null, onClick = { updates.check(context, oneClick = true) }) { Text("一键更新") }
         }
     }
 }

@@ -294,7 +294,7 @@ class TrainingBehaviorTest {
             val bytes = java.io.ByteArrayOutputStream()
             Archives(source, store).export(bytes)
             val backup = readBackup(bytes.toByteArray().inputStream(), directory.resolve("activity-backup-media"))
-            assertEquals(7, backup.formatVersion)
+            assertEquals(BUSINESS_FORMAT, backup.formatVersion)
             assertEquals(setOf(activity, hike), backup.documents.filter { it.kind == Kind.activity }.map { it.value<ActivityRecord>() }.toSet())
 
             Store(directory.resolve("activity-restored"), seed).use { restored ->
@@ -414,7 +414,7 @@ class TrainingBehaviorTest {
             val exportedBytes = java.io.ByteArrayOutputStream()
             Archives(directory.resolve("legacy-store"), store).export(exportedBytes)
             val exported = readBackup(exportedBytes.toByteArray().inputStream(), directory.resolve("backup-media-export"))
-            assertEquals(7, exported.formatVersion)
+            assertEquals(BUSINESS_FORMAT, exported.formatVersion)
             assertEquals("修改后的反馈", exported.documents.single { it.kind == Kind.session && !it.deleted }.value<Session>().notes)
         }
         val invalid = history.copy(status = "active")
@@ -608,7 +608,7 @@ class TrainingBehaviorTest {
         }
     }
 
-    @Test fun `普通写入不能改写已开始训练的原计划而完整v5恢复可以`() {
+    @Test fun `普通写入和备份恢复都保留开始时原计划`() {
         Store(directory, seed).use { store ->
             val started = session("immutable-import", "push", "active", start)
             val stored = store.put(document(Kind.session, started.id, started))
@@ -620,11 +620,11 @@ class TrainingBehaviorTest {
             }
             val backup = Backup(formatVersion = 5, documents = listOf(document(Kind.session, changed.id, changed)), exportedAt = start + 2000)
             store.import(backup, replace = true)
-            assertEquals(changed, store.get(Kind.session, started.id)!!.value<Session>())
+            assertEquals(started, store.get(Kind.session, started.id)!!.value<Session>())
         }
     }
 
-    @Test fun `Mutation完整日恢复允许撤销追加且过期修订仍冲突`() {
+    @Test fun `上传恢复合并保留追加实绩且过期修订仍冲突`() {
         Store(directory, seed).use { store ->
             val baseline = session("mutation-restore", "push", "completed", start)
             val baselineDoc = store.put(document(Kind.session, baseline.id, baseline))
@@ -643,12 +643,12 @@ class TrainingBehaviorTest {
             val restored = store.sync(SyncRequest(mutations = listOf(
                 Mutation(baselineDoc, extendedDoc.revision, restoreSession = true)
             ))).accepted.single()
-            assertEquals(baseline, restored.value<Session>())
+            assertEquals(extended, restored.value<Session>())
             val staleRestore = document(Kind.session, baseline.id, baseline.copy(notes = "过期恢复内容"))
             assertEquals(1, store.sync(SyncRequest(mutations = listOf(
                 Mutation(staleRestore, restored.revision - 1, restoreSession = true)
             ))).conflicts.size)
-            assertEquals(baseline, store.get(Kind.session, baseline.id)!!.value<Session>())
+            assertEquals(extended, store.get(Kind.session, baseline.id)!!.value<Session>())
 
             assertFailsWith<IllegalArgumentException> {
                 store.sync(SyncRequest(mutations = listOf(
@@ -728,10 +728,21 @@ class TrainingBehaviorTest {
             assertTrue(replaced.results.any { it.load?.value == 35.0 })
             assertTrue(replaced.notes.contains("来源A反馈") && replaced.notes.contains("修正来源B"))
             assertFalse(replaced.notes.contains("来源B反馈"))
+
+            val latest = store.get(Kind.session, canonicalId)!!
+            val extra = PlanItem("added-on-phone", dumbbell.id, sets = listOf(SetTarget(reps = 8)))
+            val edited = replaced.copy(items = replaced.items + extra,
+                results = replaced.results + SetResult(extra.id, 0, reps = 8, completedAt = start),
+                sourceRecords = replaced.sourceRecords.map {
+                    if (it.sourceId == b.id) it.copy(itemIds = it.itemIds + extra.id) else it
+                })
+            val withExtra = store.put(document(Kind.session, canonicalId, edited), latest.revision)
+            store.import(Backup(formatVersion = 4, documents = listOf(correctedB), exportedAt = start), false)
+            assertEquals(withExtra, store.get(Kind.session, canonicalId))
         }
     }
 
-    @Test fun `追加待执行目标保留已有目标前缀与实际组事实`() {
+    @Test fun `完成后追加和修改组目标不覆盖开始时计划及实际组`() {
         val started = session("append-target", "push", "completed", start)
         val oldDoc = document(Kind.session, started.id, started)
         val appendedItem = started.items.single().copy(sets = started.items.single().sets + started.items.single().sets.last())
@@ -742,13 +753,10 @@ class TrainingBehaviorTest {
             lookup = { kind, id -> if (kind == Kind.session && id == oldDoc.id) oldDoc else null }
         )
         val changedPrefix = started.items.single().copy(sets = listOf(started.items.single().sets.first().copy(reps = 11)) + started.items.single().sets.drop(1))
-        assertFailsWith<IllegalArgumentException> {
-            validateDocument(
-                document(Kind.session, started.id, started.copy(items = listOf(changedPrefix))),
-                list = { kind -> if (kind == Kind.session) listOf(oldDoc) else emptyList() },
-                lookup = { kind, id -> if (kind == Kind.session && id == oldDoc.id) oldDoc else null }
-            )
-        }
+        val changed = started.copy(items = listOf(changedPrefix))
+        validateDocument(document(Kind.session, started.id, changed), { emptyList() }, { _, _ -> oldDoc })
+        assertEquals(started.snapshot, changed.snapshot)
+        assertEquals(started.results, changed.results)
     }
     @Test fun `完成训练追加动作备注分别保存并重启保留组与计划快照`() {
         val database = directory.resolve("completed-action-notes")
@@ -841,7 +849,49 @@ class TrainingBehaviorTest {
         assertEquals(10, fromHistory.items.single().sets.first().reps)
     }
 
-    @Test fun `v5完整日恢复撤销备份后追加且删除日不能静默复活`() {
+    @Test fun `计划按实际编辑时间整份恢复而不是导出或导入时间`() {
+        val old = document(Kind.program, program.id, program).stampPlanEdit(null, start)
+        val revised = program.copy(name = "新的安排", slots = program.slots.reversed())
+        val newer = document(Kind.program, revised.id, revised).stampPlanEdit(old, start + 100)
+        assertEquals(newer, newer.stampPlanEdit(newer, start + 200))
+        Store(directory, seed).use { store ->
+            fun restore(doc: Document, replace: Boolean = false) = store.import(
+                Backup(documents = listOf(doc), exportedAt = start + 1000, healthManifest = HealthBackupManifest("complete")), replace)
+            restore(old)
+            restore(newer)
+            val saved = store.get(Kind.program, program.id)!!
+            assertEquals(revised.copy(modifiedAt = start + 100), saved.value<Program>())
+            restore(old, true)
+            store.import(Backup(formatVersion = 5, documents = listOf(document(Kind.program, program.id, program)), exportedAt = start + 9999), true)
+            assertEquals(saved, store.get(Kind.program, program.id))
+            val deleted = newer.copy(deleted = true).stampPlanEdit(newer, start + 300)
+            restore(deleted)
+            restore(newer, true)
+            assertTrue(store.get(Kind.program, program.id)!!.deleted)
+        }
+    }
+
+    @Test fun `同日新计划独立于两侧完成组且重复恢复不增加实绩`() {
+        val day = session("backup-merge", "push", "completed", start)
+        val common = day.results.single()
+        val old = day.copy(results = listOf(common, common.copy(setIndex = 1)), planModifiedAt = start)
+        val newerItem = day.items.single().copy(sets = List(5) { SetTarget(reps = 12) })
+        val newer = day.copy(items = listOf(newerItem), results = listOf(common, common.copy(setIndex = 2)), planModifiedAt = start + 500)
+        Store(directory, seed).use { store ->
+            store.put(document(Kind.session, old.id, old))
+            fun restore(session: Session) = store.import(Backup(formatVersion = 5, documents = listOf(
+                document(Kind.session, session.id, session)), exportedAt = start), false)
+            restore(newer)
+            val saved = store.get(Kind.session, day.id)!!
+            val merged = saved.value<Session>()
+            assertEquals(listOf(newerItem), merged.items)
+            assertEquals(setOf(0, 1, 2), merged.results.map { it.setIndex }.toSet())
+            restore(old); restore(newer)
+            assertEquals(saved, store.get(Kind.session, day.id))
+        }
+    }
+
+    @Test fun `恢复同日备份保留两侧内容且删除日不能静默复活`() {
         val date = "2026-10-29"
         val legacy = Session(
             "source-v5", "旧训练", null, listOf(dumbbell), null, status = "completed",
@@ -868,10 +918,10 @@ class TrainingBehaviorTest {
             ) { null }
             val backup = readBackup(bytes.toByteArray().inputStream(), directory.resolve("v5-restore-media"))
                 .copy(formatVersion = 5, healthManifest = null)
-            assertFailsWith<ImportConflict> { store.import(backup, replace = false) }
+            store.import(backup, replace = false)
             store.import(backup, replace = true)
             val initialRestore = store.get(Kind.session, dayId)!!.value<Session>()
-            assertEquals("v5根级反馈", initialRestore.notes)
+            assertEquals(setOf("来源反馈", "v5根级反馈"), initialRestore.notes.split("\n\n").toSet())
             assertTrue(initialRestore.items.any { it.id == extra.id })
             assertEquals(listOf(extra.id), initialRestore.skippedItems)
             assertTrue(initialRestore.exercises.any { it.id == assisted.id })
@@ -900,9 +950,10 @@ class TrainingBehaviorTest {
 
             store.import(backup, replace = true)
             val restored = store.get(Kind.session, dayId)!!.value<Session>()
-            assertEquals(canonical, restored)
-            assertFalse(restored.items.any { it.id == "second-item" || it.id == laterItem.id })
-            assertFalse(restored.sourceRecords.any { it.sourceId == second.id })
+            assertEquals(afterBackupChanges, restored)
+            val revision = store.get(Kind.session, dayId)!!.revision
+            store.import(backup, replace = false)
+            assertEquals(revision, store.get(Kind.session, dayId)!!.revision)
 
             val restoredDoc = store.get(Kind.session, dayId)!!
             store.sync(SyncRequest(mutations = listOf(Mutation(restoredDoc.copy(deleted = true), restoredDoc.revision))))

@@ -7,7 +7,7 @@ import java.time.LocalDate
 val wireJson = Json { encodeDefaults = true; ignoreUnknownKeys = false }
 
 enum class Kind { muscle, media, exercise, gym, equipment, program, plan, session, arrangement, activity }
-const val BUSINESS_FORMAT = 7
+const val BUSINESS_FORMAT = 8
 val exerciseTypes = setOf("strength", "stretch", "warmup")
 const val SOURCE_UNKNOWN_EQUIPMENT_TAG = "source_unknown"
 val photoExtensions = mapOf("image/jpeg" to "jpg", "image/png" to "png", "image/webp" to "webp", "image/gif" to "gif",
@@ -31,7 +31,7 @@ val photoExtensions = mapOf("image/jpeg" to "jpg", "image/png" to "png", "image/
 )
 @Serializable data class SlotStart(val items: List<PlanItem>, val gymId: String? = null, val savedDate: String? = null, val savedAt: Long? = null, val notes: String = "")
 @Serializable data class SplitSlot(val id: String, val name: String, val muscles: List<String>, val start: SlotStart? = null)
-@Serializable data class Program(val id: String, val name: String, val slots: List<SplitSlot>)
+@Serializable data class Program(val id: String, val name: String, val slots: List<SplitSlot>, val modifiedAt: Long? = null)
 @Serializable data class Load(val value: Double, val unit: String = "kg", val meaning: String = "total", val mode: String = "external")
 @Serializable data class SetTarget(
     val reps: Int? = null, val repsMax: Int? = null, val seconds: Int? = null,
@@ -51,7 +51,8 @@ fun targetMeasurement(target: SetTarget?, fallback: String): String = when {
 )
 @Serializable data class Plan(
     val id: String, val name: String, val programId: String? = null, val slotId: String? = null,
-    val gymId: String? = null, val date: String? = null, val items: List<PlanItem> = emptyList(), val notes: String = ""
+    val gymId: String? = null, val date: String? = null, val items: List<PlanItem> = emptyList(), val notes: String = "",
+    val modifiedAt: Long? = null
 )
 @Serializable data class SetSegment(val reps: Int, val load: Load? = null)
 @Serializable data class SetResult(
@@ -70,7 +71,7 @@ fun targetMeasurement(target: SetTarget?, fallback: String): String = when {
 @Serializable data class Arrangement(
     val id: String = "current", val programId: String? = null,
     val selectedPlans: Map<String, Map<String, String>> = emptyMap(),
-    val nextOverrides: Map<String, ArrangementOverride> = emptyMap()
+    val nextOverrides: Map<String, ArrangementOverride> = emptyMap(), val modifiedAt: Long? = null
 )
 /** 训练开始时保存计划和动作说明；canonical session 按本地日期保存所有实际结果。 */
 @Serializable data class Session(
@@ -79,7 +80,7 @@ fun targetMeasurement(target: SetTarget?, fallback: String): String = when {
     val results: List<SetResult> = emptyList(), val notes: String = "",
     val items: List<PlanItem> = snapshot?.items ?: emptyList(), val skippedItems: List<String> = emptyList(),
     val arrangementOverrideId: String? = null, val splitSlotName: String? = null,
-    val localDate: String, val sourceRecords: List<SessionSource> = emptyList()
+    val localDate: String, val sourceRecords: List<SessionSource> = emptyList(), val planModifiedAt: Long? = null
 )
 
 fun splitTrainingLabel(name: String?): String? = when (name) {
@@ -311,12 +312,7 @@ fun mergeImportedSessions(existing: List<Document>, incoming: List<Document>, re
         .associateBy { it.value<Session>().localDate }
     val existingDeletedDays = existingNormalized.filter { it.kind == Kind.session && it.deleted && it.id.startsWith("day-") }
         .mapTo(hashSetOf()) { it.id }
-    val incomingCanonicalDates = incoming.filter { it.kind == Kind.session && !it.deleted && it.isCanonicalSessionDocument() }
-        .mapTo(hashSetOf()) { it.value<Session>().localDate }
-    val incomingDeletedDays = incomingNormalized.filter { it.kind == Kind.session && it.deleted && it.id.startsWith("day-") }
-        .map { it.id }.toSet()
-    if (!replace && existingByDate.values.any { dailySessionId(LocalDate.parse(it.value<Session>().localDate)) in incomingDeletedDays })
-        throw ImportConflict("导入包包含已存在训练日的删除标记；需明确选择替换")
+    // An older backup's tombstone must not erase an actual workout currently on the device.
     val mergedSessions = incomingSessions.map { incomingDoc ->
         val session = incomingDoc.value<Session>()
         val current = existingByDate[session.localDate]
@@ -324,13 +320,10 @@ fun mergeImportedSessions(existing: List<Document>, incoming: List<Document>, re
             if (!replace && dailySessionId(LocalDate.parse(session.localDate)) in existingDeletedDays)
                 throw ImportConflict("已删除训练日不能被导入资料静默恢复；需明确选择替换")
             incomingDoc
-        } else if (session.localDate in incomingCanonicalDates) {
-            if (current.data == incomingDoc.data) current
-            else if (!replace) throw ImportConflict("完整每日备份与已有训练不同；需明确选择替换")
-            else incomingDoc.copy(revision = current.revision)
-        } else mergeImportedDay(current, incomingDoc, replace)
+        } else if (current.data == incomingDoc.data) current else mergeImportedDay(current, incomingDoc, replace)
     }
-    val tombstones = incomingNormalized.filter { it.kind == Kind.session && it.deleted }
+    val liveDayIds = existingByDate.values.mapTo(hashSetOf()) { it.id }
+    val tombstones = incomingNormalized.filter { it.kind == Kind.session && it.deleted && it.id !in liveDayIds }
     val otherIncoming = incomingNormalized.filter { it.kind != Kind.session }
     val result = otherIncoming + tombstones + mergedSessions
     require(result.map { it.kind to it.id }.distinct().size == result.size) { "导入归并产生重复资料标识" }
@@ -341,112 +334,65 @@ private fun mergeImportedDay(existingDoc: Document, incomingDoc: Document, repla
     val existing = existingDoc.value<Session>()
     val incoming = incomingDoc.value<Session>()
     require(existing.localDate == incoming.localDate && existing.id == incoming.id) { "每日训练标识冲突" }
-    val items = existing.items.associateByTo(linkedMapOf()) { it.id }
+    val plan = if ((incoming.planModifiedAt ?: 0) > (existing.planModifiedAt ?: 0)) incoming else existing
+    val other = if (plan === existing) incoming else existing
     val results = existing.results.associateByTo(linkedMapOf()) { it.itemId to it.setIndex }
-    val exercises = existing.exercises.associateByTo(linkedMapOf()) { it.id }
-    val skipped = (existing.skippedItems + incoming.skippedItems).distinct().toMutableList()
-    val sources = existing.sourceRecords.associateByTo(linkedMapOf()) { it.sourceId }
-    val sourceItems = sources.values.flatMapTo(hashSetOf()) { it.itemIds }
-    val incomingSourceItems = incoming.sourceRecords.flatMapTo(hashSetOf()) { it.itemIds }
-    val notes = existing.notes.split("\n\n").filter { it.isNotBlank() }.toMutableList()
-
-    fun facts(session: Session, ids: Set<String>) = Triple(
-        session.items.filter { it.id in ids }.sortedBy { it.id },
-        session.results.filter { it.itemId in ids }.sortedWith(compareBy<SetResult> { it.itemId }.thenBy { it.setIndex }),
-        session.exercises
-    )
-
-    for (source in incoming.sourceRecords) {
-        require(source.itemIds.all { id -> incoming.items.any { it.id == id } }) { "导入来源动作映射缺少动作内容" }
-        val prior = sources[source.sourceId]
-        if (prior != null) {
-            if (prior.itemIds != source.itemIds) throw ImportConflict("同一来源动作映射不能删除或重新关联：${source.sourceId}")
-            val priorFacts = facts(existing, prior.itemIds.toSet())
-            val nextFacts = facts(incoming, source.itemIds.toSet())
-            val same = prior.copy(itemIds = emptyList(), notes = "") == source.copy(itemIds = emptyList(), notes = "") &&
-                priorFacts.first == nextFacts.first && priorFacts.second == nextFacts.second &&
-                priorFacts.third.filter { ex -> priorFacts.first.any { it.exerciseId == ex.id } } ==
-                nextFacts.third.filter { ex -> nextFacts.first.any { it.exerciseId == ex.id } } &&
-                (prior.notes == source.notes || prior.notes.isBlank() && source.notes in notes)
-            if (same) continue
-            if (!replace) throw ImportConflict("同一来源已有不同内容：${source.sourceId}；需明确替换")
-            prior.notes.takeIf { it.isNotBlank() }?.let { note -> notes.remove(note) }
-            prior.itemIds.forEach { id ->
-                if (sources.values.any { it.sourceId != source.sourceId && id in it.itemIds }) return@forEach
-                items.remove(id)
-                results.keys.removeAll { it.first == id }
-                skipped.remove(id)
-            }
-        }
-        source.itemIds.forEach { id ->
-            val nextItem = incoming.items.single { it.id == id }
-            val priorItem = items[id]
-            if (priorItem != null && priorItem != nextItem) throw ImportConflict("不同来源动作标识冲突：$id")
-            items[id] = nextItem
-            incoming.results.filter { it.itemId == id }.forEach { result ->
-                val key = result.itemId to result.setIndex
-                val priorResult = results[key]
-                if (priorResult != null && priorResult != result) throw ImportConflict("不同来源完成组标识冲突：$id/${result.setIndex}")
-                results[key] = result
-            }
-        }
-        sources[source.sourceId] = source
-        sourceItems += source.itemIds
-        source.itemIds.filter { it in incoming.skippedItems }.forEach { id -> if (id !in skipped) skipped += id }
-        source.notes.takeIf { it.isNotBlank() }?.let { if (it !in notes) notes += it }
-        incoming.exercises.filter { exercise -> source.itemIds.any { id -> incoming.items.single { it.id == id }.exerciseId == exercise.id } }
-            .forEach { exercise ->
-                val priorExercise = exercises[exercise.id]
-                val otherUsesExercise = items.values.any { item ->
-                    item.exerciseId == exercise.id && item.id !in source.itemIds
-                }
-                if (priorExercise != null && priorExercise != exercise && otherUsesExercise)
-                    throw ImportConflict("不能替换其他来源的动作说明：${exercise.id}")
-                exercises[exercise.id] = exercise
-            }
-    }
-
-    val nativeIncomingItems = incoming.items.filterNot { it.id in incomingSourceItems }
-    for (item in nativeIncomingItems) {
-        val prior = items[item.id]
-        if (prior != null && prior != item && !replace) throw ImportConflict("当日原生动作内容不同：${item.id}")
-        if (prior != null && prior != item && item.id in sourceItems) throw ImportConflict("不能替换其他来源的动作：${item.id}")
-        items[item.id] = item
-    }
-    val nativeExerciseIds = nativeIncomingItems.mapTo(hashSetOf()) { it.exerciseId }
-    incoming.exercises.filter { it.id in nativeExerciseIds }.forEach { exercise ->
-        val prior = exercises[exercise.id]
-        val otherUsesExercise = items.values.any { it.exerciseId == exercise.id && it.id !in incomingSourceItems }
-        if (prior != null && prior != exercise && otherUsesExercise && !replace)
-            throw ImportConflict("当日动作说明不同：${exercise.id}")
-        if (prior != null && prior != exercise && otherUsesExercise && sourceItems.any { id -> items[id]?.exerciseId == exercise.id })
-            throw ImportConflict("不能替换其他来源的动作说明：${exercise.id}")
-        exercises[exercise.id] = exercise
-    }
-    if (incoming.sourceRecords.isEmpty() && incoming.notes.isNotBlank()) {
-        if (!replace && notes.isNotEmpty() && notes.joinToString("\n\n") != incoming.notes)
-            throw ImportConflict("当日反馈内容不同；需明确选择替换")
-        if (replace && sources.isEmpty()) notes.clear()
-        if (incoming.notes !in notes) notes += incoming.notes
-    }
-    val nativeIncomingResults = incoming.results.filterNot { it.itemId in incomingSourceItems }
-    for (result in nativeIncomingResults) {
+    for (result in incoming.results) {
         val key = result.itemId to result.setIndex
         val prior = results[key]
-        if (prior != null && prior != result && !replace) throw ImportConflict("当日原生完成组内容不同：${result.itemId}/${result.setIndex}")
-        if (prior != null && prior != result && result.itemId in sourceItems) throw ImportConflict("不能替换其他来源的完成组")
+        if (prior != null && prior != result && !replace)
+            throw ImportConflict("同一完成组有不同读数：${result.itemId}/${result.setIndex + 1}")
         results[key] = result
     }
-    val merged = existing.copy(
-        status = if (results.isEmpty() && existing.status == "completed") "cancelled" else existing.status,
-        sourceRecords = sources.values.toList(),
-        exercises = exercises.values.toList(),
-        items = items.values.toList(),
-        results = results.values.toList(),
-        skippedItems = skipped,
-        notes = notes.joinToString("\n\n")
+    val lastSet = mutableMapOf<String, Int>()
+    for ((id, index) in results.keys) lastSet[id] = maxOf(lastSet[id] ?: -1, index)
+    val otherItems = other.items.associateBy { it.id }
+    val items = plan.items.associateByTo(linkedMapOf()) { it.id }
+    val plannedIds = items.keys.toSet()
+    for (item in other.items) {
+        val prior = items[item.id]
+        if (prior != null && prior.exerciseId != item.exerciseId) throw ImportConflict("同一训练条目对应不同动作：${item.id}")
+        if (prior == null && (plan.planModifiedAt == null || item.id in lastSet)) items[item.id] = item
+    }
+    // A retained actual set still needs its original target index when the newer plan was shortened.
+    for ((id, index) in lastSet) {
+        val item = requireNotNull(items[id]) { "实际组没有对应动作：$id" }
+        val extra = otherItems[id]
+        if (index >= item.sets.size && extra != null && extra.sets.size > item.sets.size)
+            items[id] = item.copy(sets = item.sets + extra.sets.subList(item.sets.size, minOf(index + 1, extra.sets.size)))
+    }
+    val sources = existing.sourceRecords.associateByTo(linkedMapOf()) { it.sourceId }
+    val notes = existing.notes.split("\n\n").filterTo(linkedSetOf()) { it.isNotBlank() }
+    for (source in incoming.sourceRecords) {
+        val prior = sources[source.sourceId]
+        val base = if (replace || prior == null) source else prior
+        val ids = (prior?.itemIds.orEmpty() + source.itemIds).distinct().filter(items::containsKey)
+        sources[source.sourceId] = base.copy(itemIds = ids)
+        if (replace && prior != null && prior.notes != source.notes) notes.remove(prior.notes)
+    }
+    val retainedSources = sources.values.map { source ->
+        if (source.itemIds.all(items::containsKey)) source else source.copy(itemIds = source.itemIds.filter(items::containsKey))
+    }
+    val priorSourceNotes = existing.sourceRecords.mapTo(hashSetOf()) { it.notes }
+    notes += incoming.notes.split("\n\n").filter { it.isNotBlank() && it !in priorSourceNotes }
+    val exercises = (plan.exercises + other.exercises).distinctBy { it.id }
+    val started = listOfNotNull(existing.startedAt, incoming.startedAt).minOrNull()
+    val ended = listOfNotNull(existing.endedAt, incoming.endedAt).maxOrNull()
+    val root = if (incoming.startedAt != null && started == incoming.startedAt && started != existing.startedAt) incoming else existing
+    val skipped = if (plan.planModifiedAt != null) plan.skippedItems + items.keys.filterNot(plannedIds::contains)
+        else existing.skippedItems + incoming.skippedItems
+    val merged = root.copy(
+        snapshot = root.snapshot ?: existing.snapshot ?: incoming.snapshot, startedAt = started, endedAt = ended,
+        status = when {
+            results.isNotEmpty() && (existing.status == "completed" || incoming.status == "completed") -> "completed"
+            ended == null && (existing.status == "active" || incoming.status == "active") -> "active"
+            else -> "cancelled"
+        },
+        planModifiedAt = plan.planModifiedAt, sourceRecords = retainedSources, exercises = exercises,
+        items = items.values.toList(), results = results.values.toList(),
+        skippedItems = skipped.distinct().filter(items::containsKey), notes = notes.joinToString("\n\n")
     )
-    return document(Kind.session, merged.id, merged).copy(revision = existingDoc.revision)
+    return if (merged == existing) existingDoc else document(Kind.session, merged.id, merged).copy(revision = existingDoc.revision)
 }
 
 fun Document.displayName(): String = data["name"]?.jsonPrimitive?.content ?: id
@@ -518,7 +464,6 @@ fun validateDocument(
     doc: Document,
     list: (Kind) -> List<Document>,
     lookup: (Kind, String) -> Document?,
-    replaceSourceIds: Set<String> = emptySet(),
     restoreSession: Boolean = false,
     requireNewResultTimes: Boolean = true
 ) {
@@ -712,34 +657,33 @@ fun validateDocument(
                 require(old.localDate == session.localDate && old.snapshot == session.snapshot && old.startedAt == session.startedAt) {
                     "已有训练日期、开始时间及原计划不能改写"
                 }
-                val replacedItemIds = old.sourceRecords.filter { it.sourceId in replaceSourceIds }.flatMapTo(hashSetOf()) { it.itemIds }
-                val replacedExerciseIds = old.items.filter { it.id in replacedItemIds }.mapTo(hashSetOf()) { it.exerciseId }
-                old.exercises.filterNot { it.id in replacedExerciseIds }.forEach { exercise ->
+                old.exercises.forEach { exercise ->
                     val normalized = repairHistoricalEquipmentDocument(document(Kind.exercise, exercise.id, exercise)).value<Exercise>()
                     val updated = session.exercises.singleOrNull { it.id == exercise.id }?.let { candidate ->
                         repairHistoricalEquipmentDocument(document(Kind.exercise, candidate.id, candidate)).value<Exercise>()
                     }
                     require(updated == normalized) { "已经记录的动作说明不能改写" }
                 }
+                val editingFinished = old.status != "active" && session.status == old.status
+                val existingItemIds = old.items.mapTo(hashSetOf()) { it.id }
                 old.sourceRecords.forEach { source ->
                     val nextSource = session.sourceRecords.singleOrNull { it.sourceId == source.sourceId }
-                    val replaceSource = source.sourceId in replaceSourceIds
-                    require(nextSource != null && nextSource.localDate == source.localDate && nextSource.itemIds == source.itemIds &&
-                        (replaceSource || nextSource.copy(notes = "") == source.copy(notes = ""))) {
+                    // 订正可把新增动作归到同日相应分化，原有动作不能跨来源移动。
+                    val retained = if (editingFinished) nextSource?.itemIds?.filter(existingItemIds::contains) else nextSource?.itemIds
+                    require(nextSource != null && nextSource.localDate == source.localDate && retained == source.itemIds &&
+                        nextSource.copy(notes = "", itemIds = source.itemIds) == source.copy(notes = "")) {
                         "已有训练来源事实不能改写、删除或重新关联"
                     }
                 }
-                old.skippedItems.forEach { id ->
-                    if (id !in replacedItemIds) require(id in session.skippedItems) { "已跳过动作不能被删除" }
-                }
+                if (!editingFinished) require(session.skippedItems.containsAll(old.skippedItems)) { "已跳过动作不能被删除" }
                 old.items.forEach { oldItem ->
                     val nextItem = session.items.singleOrNull { it.id == oldItem.id }
                     if (nextItem == null) {
                         require(old.results.none { it.itemId == oldItem.id }) {
                             "已有实际组关联的动作不能删除"
                         }
-                    } else if (oldItem.id !in replacedItemIds && (oldItem.id in old.skippedItems || old.status != "active" && session.status != "active")) {
-                        require(nextItem.sets.take(oldItem.sets.size) == oldItem.sets) { "已结束或被替换的训练目标不能改写" }
+                    } else if (!editingFinished && oldItem.id in old.skippedItems) {
+                        require(nextItem.sets.take(oldItem.sets.size) == oldItem.sets) { "已被替换的训练目标不能改写" }
                     }
                 }
                 val oldResultKeys = old.results.mapTo(hashSetOf()) { it.itemId to it.setIndex }

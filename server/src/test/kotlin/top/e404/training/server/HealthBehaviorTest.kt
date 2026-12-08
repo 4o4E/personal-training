@@ -103,7 +103,7 @@ class HealthBehaviorTest {
         writeBackup(backup, bytes, { null }, sequenceOf(row))
         val seen = mutableListOf<HealthBackupEntry>()
         val restored = readBackup(ByteArrayInputStream(bytes.toByteArray()), directory.resolve("media"), seen::add)
-        assertEquals(7, restored.formatVersion)
+        assertEquals(BUSINESS_FORMAT, restored.formatVersion)
         assertEquals(backup.healthManifest, restored.healthManifest)
         assertEquals(listOf(row), seen)
         assertFails { readBackup(ByteArrayInputStream(bytes.toByteArray()), directory.resolve("media-no-consumer")) }

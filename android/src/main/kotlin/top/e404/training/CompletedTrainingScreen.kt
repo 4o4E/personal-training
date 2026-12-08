@@ -29,11 +29,11 @@ import androidx.compose.ui.unit.dp
 import top.e404.training.shared.*
 
 @Composable
-fun CompletedTrainingScreen(session: Session, today: java.time.LocalDate, viewModel: TrainingViewModel) {
+fun CompletedTrainingScreen(session: Session, viewModel: TrainingViewModel, onEdit: () -> Unit) {
     val state by viewModel.repository.data.collectAsStateWithLifecycle()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Button(onClick = { viewModel.resumeToday(today) }, modifier = Modifier.fillMaxWidth()) { Text("继续训练") }
+            Button(onClick = onEdit, modifier = Modifier.fillMaxWidth()) { Text("编辑") }
         }
         items(session.items.filter { item -> item.id !in session.skippedItems || session.results.any { it.itemId == item.id } }, key = { it.id }) { item ->
             val exercise = session.exercises.singleOrNull { it.id == item.exerciseId } ?: return@items

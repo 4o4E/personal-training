@@ -30,6 +30,45 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
 
+@Composable private fun PermissionButton(label: String, configured: Boolean, onClick: () -> Unit) {
+    if (configured) OutlinedButton(onClick) { Text(label) } else Button(onClick) { Text(label) }
+}
+
+@Composable internal fun TimerPermissionSettings(permissionRevision: Int) {
+    val context = LocalContext.current
+    val preferences = (context.applicationContext as TrainingApplication).preferences
+    val choices by preferences.data.collectAsState()
+    var changed by remember { mutableIntStateOf(0) }
+    val notifications = remember(permissionRevision, changed) { TimerEngine.canNotify(context) }
+    val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { changed++ }
+    fun notificationSettings() = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+    val appUri = Uri.fromParts("package", context.packageName, null)
+    PermissionButton("通知授权与声音设置", notifications) {
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            request.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else context.startActivity(notificationSettings())
+    }
+    if (Build.VERSION.SDK_INT >= 31) {
+        val exact = remember(permissionRevision) { TimerEngine.canSchedule(context) }
+        PermissionButton("定时唤醒", exact) { context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, appUri)) }
+    }
+    val unrestricted = remember(permissionRevision) {
+        context.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+    }
+    PermissionButton("应用电池与后台设置", unrestricted || choices.backgroundSettingsVisited) {
+        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, appUri))
+        preferences.visitedBackgroundSettings()
+    }
+    if (Build.VERSION.SDK_INT >= 36) {
+        val allowed = remember(permissionRevision, changed) { TimerEngine.canRequestLiveUpdates(context) }
+        PermissionButton("流体云（灵动岛）", allowed) {
+            val promotion = Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            try { context.startActivity(promotion) }
+            catch (_: android.content.ActivityNotFoundException) { context.startActivity(notificationSettings()) }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun SettingsScreen(viewModel: TrainingViewModel, permissionRevision: Int, preferences: AppPreferences, updates: AppUpdateViewModel) {
     val context = LocalContext.current
@@ -38,9 +77,6 @@ import java.time.ZoneOffset
     var url by rememberSaveable { mutableStateOf(connection.url) }
     // token 草稿不进入 SavedState，也不进入业务数据库和备份。
     var token by remember { mutableStateOf(connection.token) }
-    var permissionChanged by remember { mutableIntStateOf(0) }
-    val notifications = remember(permissionRevision, permissionChanged) { TimerEngine.canNotify(context) }
-    val exact = remember(permissionRevision) { TimerEngine.canSchedule(context) }
     var importUri by rememberSaveable { mutableStateOf<String?>(null) }
     var transferMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var importing by remember { mutableStateOf(false) }
@@ -57,7 +93,6 @@ import java.time.ZoneOffset
     var datePickerTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var awaitingExportFile by rememberSaveable { mutableStateOf(false) }
     var selectiveExportMessage by rememberSaveable { mutableStateOf<String?>(null) }
-    val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permissionChanged++ }
     fun selectedExportMessage(summary: SelectiveExportSummary): String =
         when {
             summary.online + summary.cached + summary.missing == 0 -> "ZIP 已生成。"
@@ -105,12 +140,7 @@ import java.time.ZoneOffset
                 requireNotNull(context.contentResolver.openInputStream(Uri.parse(uri))) { "无法打开所选备份文件" }.use { input ->
                     if (complete) repository.restoreCompleteBackup(input, replace) else repository.import(input, replace)
                 }
-                transferMessage = when {
-                    complete && replace -> "完整备份已明确替换恢复。"
-                    complete -> "完整备份已合并恢复。"
-                    replace -> "本机训练资料已替换导入。"
-                    else -> "本机训练资料已合并导入。"
-                }
+                transferMessage = if (complete) "完整备份已恢复。" else "本机备份已恢复。"
                 importUri = null
                 choosingCompleteRestore = false
             } finally {
@@ -119,25 +149,19 @@ import java.time.ZoneOffset
         }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("返回后继续当前操作；训练读数和休息计时会保留。", style = MaterialTheme.typography.bodySmall)
         val choices by preferences.data.collectAsState()
-        InfoCard("应用外观") {
-            Choice("深浅模式", choices.appearance, Appearance.entries.map { it to it.title }, preferences::appearance)
-            Text("默认跟随系统；切换外观不会重置训练、编辑内容或休息计时。", style = MaterialTheme.typography.bodySmall)
+        Card(Modifier.fillMaxWidth()) {
+            Choice("深色模式", choices.appearance, Appearance.entries.map { it to it.title }, preferences::appearance, Modifier.padding(14.dp))
         }
         AppUpdateCard(updates)
         InfoCard("计时与系统提醒") {
-            Text(if (notifications) "通知显示已具备" else "通知未授权或提醒渠道已关闭", color = if (notifications) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
-            Text(if (exact) "精确定时唤醒权限已具备" else "精确定时唤醒权限未具备", color = if (exact) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
-            Text("默认仅振动；选择铃声后按系统媒体音量播放。正常倒计时通知静默。系统勿扰可能抑制声音或振动。", style = MaterialTheme.typography.bodySmall)
             var seconds by rememberSaveable { mutableStateOf(choices.restAlertSeconds.toString()) }
-            TextInput("休息到时提醒秒数", seconds, { input ->
+            TextInput("休息结束提醒持续时长（秒）", seconds, { input ->
                 if (input.isEmpty() || input.all(Char::isDigit) && input.toIntOrNull() != null) {
                     seconds = input
                     input.toIntOrNull()?.let(preferences::restAlertSeconds)
                 }
             }, numeric = true, modifier = Modifier.widthIn(max = 200.dp))
-            Text("0：一直提醒，手动停止。大于 0：提醒相应秒数后自动结束休息。", style = MaterialTheme.typography.bodySmall)
             val ringtoneLabel = when {
                 choices.timerRingtoneUri.isNullOrEmpty() -> "无声音（仅振动）"
                 else -> RingtoneManager.getRingtone(context, Uri.parse(choices.timerRingtoneUri))?.getTitle(context) ?: "已选择的系统铃声"
@@ -152,29 +176,7 @@ import java.time.ZoneOffset
                     putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, choices.timerRingtoneUri?.takeIf { it.isNotEmpty() }?.let(Uri::parse))
                 })
             }) { Text("选择提醒铃声") }
-            Button(onClick = {
-                if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
-                    askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-                else context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
-            }) { Text("通知授权与声音设置") }
-            if (!exact && Build.VERSION.SDK_INT >= 31) Button(onClick = { context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${context.packageName}"))) }) { Text("允许定时唤醒") }
-            OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))) }) { Text("应用电池与后台设置") }
-            val liveUpdates = remember(permissionRevision, permissionChanged) { TimerEngine.canRequestLiveUpdates(context) }
-            val promoted = remember(permissionRevision, permissionChanged) { TimerEngine.isActiveNotificationPromoted(context) }
-            Text(when {
-                promoted -> "当前休息通知已由系统提升展示。"
-                Build.VERSION.SDK_INT < 36 -> "当前Android版本不支持Live Updates；仍使用普通倒计时通知。"
-                !notifications -> "通知权限未具备，无法请求Live Updates；请先允许通知。"
-                !liveUpdates -> "系统未允许提升此通知；可在系统通知设置中检查相关权限。"
-                else -> "系统支持且允许请求Live Updates，实际是否提升以系统通知状态为准。"
-            }, style = MaterialTheme.typography.bodySmall)
-            if (Build.VERSION.SDK_INT >= 36) {
-                Text("OxygenOS 还需在系统设置中开启“流体云显示实时活动”；允许应用通知不代表此开关已开启。", style = MaterialTheme.typography.bodySmall)
-                OutlinedButton(onClick = {
-                    context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
-                }) { Text("实时活动显示设置") }
-            }
+            TimerPermissionSettings(permissionRevision)
         }
         InfoCard("自有后端") {
             TextInput("后端地址", url, { url = it }, keyboardType = KeyboardType.Uri)
@@ -246,10 +248,6 @@ import java.time.ZoneOffset
             if (selectiveExportBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
             selectiveExportMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
-        InfoCard("教学素材") {
-            Text("动作教学显示主要/辅助部位文字、已有动作图片及在线视频；没有可用图片或视频时显示文字说明。")
-            Text("公开动作图片和 SmartWorkout 视频由手机按需直接从来源网站下载并缓存，缓存后可离线查看或播放；自有后端不提供这些公开素材。用户上传的器械图片仍通过后端同步。")
-        }
     }
     if (datePickerTarget != null) {
         val target = datePickerTarget!!
@@ -275,12 +273,12 @@ import java.time.ZoneOffset
         AlertDialog(
             onDismissRequest = { if (!importing) importUri = null },
             title = { Text("选择导入方式") },
-            text = { Text("旧训练包继续使用离线本机导入。包含完整健康资料的备份必须通过在线恢复；未连接后端时会在任何本机资料修改前拒绝。请选择恢复范围与合并/替换策略。") },
+            text = { Text("训练记录合并，计划保留最后修改的版本。完整健康备份需在线恢复。") },
             confirmButton = {
                 Column(Modifier.fillMaxWidth()) {
                     TextButton(enabled = !importing, onClick = { choosingCompleteRestore = true }) { Text("在线完整恢复…") }
-                    TextButton(enabled = !importing, onClick = { importBackup(uri, complete = false, replace = false) }) { Text("合并本机训练包") }
-                    TextButton(enabled = !importing, onClick = { importBackup(uri, complete = false, replace = true) }) { Text("明确替换本机训练包") }
+                    TextButton(enabled = !importing, onClick = { importBackup(uri, complete = false, replace = false) }) { Text("恢复本机备份") }
+                    TextButton(enabled = !importing, onClick = { importBackup(uri, complete = false, replace = true) }) { Text("恢复并采用备份中的冲突读数和资料") }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(enabled = !importing, onClick = { importUri = null }) { Text("取消") }
                     }
@@ -293,11 +291,11 @@ import java.time.ZoneOffset
         AlertDialog(
             onDismissRequest = { if (!importing) choosingCompleteRestore = false },
             title = { Text("在线完整备份恢复") },
-            text = { Text("此操作通过已配置后端恢复完整训练与健康资料。合并保留已有不同内容并报告冲突；明确替换会按服务端规则覆盖同名资料。离线时请求会在手机本机资料变更前拒绝。") },
+            text = { Text("训练记录合并，计划保留最后修改的版本。同一组读数或健康资料不一致时，默认停止恢复。") },
             confirmButton = {
                 Column(Modifier.fillMaxWidth()) {
-                    TextButton(enabled = !importing, onClick = { importBackup(uri, complete = true, replace = false) }) { Text("合并恢复") }
-                    TextButton(enabled = !importing, onClick = { importBackup(uri, complete = true, replace = true) }) { Text("明确替换恢复") }
+                    TextButton(enabled = !importing, onClick = { importBackup(uri, complete = true, replace = false) }) { Text("恢复完整备份") }
+                    TextButton(enabled = !importing, onClick = { importBackup(uri, complete = true, replace = true) }) { Text("恢复并采用备份中的冲突读数和资料") }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(enabled = !importing, onClick = { choosingCompleteRestore = false }) { Text("返回") }
                     }

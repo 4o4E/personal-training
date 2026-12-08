@@ -69,7 +69,7 @@ class SessionCorrectionTest {
         val completed = arranged.copy(results = listOf(SetResult(item.id, 0, reps = 8)))
         assertEquals("program" to "override", arrangementOverrideToConsume(arranged, completed))
     }
-    @Test fun `历史订正允许真实动作器械备注但拒绝改写快照时间和原始组目标`() {
+    @Test fun `结束后可改本次目标及完成情况但保留快照和真实时间`() {
         val startedAt = session.startedAt!!
         val result = SetResult(item.id, 0, reps = 8, completedAt = startedAt + 1000)
         val before = session.copy(status = "completed", endedAt = startedAt + 2000, results = listOf(result))
@@ -83,8 +83,13 @@ class SessionCorrectionTest {
         val changedTarget = corrected.copy(items = correctedItems.map { changedItem ->
             changedItem.copy(sets = changedItem.sets.map { it.copy(reps = 11) })
         })
+        val finished = changedTarget.copy(results = listOf(result.copy(setIndex = 1, reps = 6)))
+        val changed = document(Kind.session, before.id, finished)
+        validateDayHistorySessionEdit(original, changed)
+        validateDocument(changed, { emptyList() }, { _, _ -> original })
+        assertEquals(snapshot, finished.snapshot)
         assertFailsWith<IllegalArgumentException> {
-            validateDayHistorySessionEdit(original, document(Kind.session, before.id, changedTarget))
+            validateDayHistorySessionEdit(original, document(Kind.session, before.id, finished.copy(snapshot = snapshot.copy(name = "别的计划"))))
         }
         assertFailsWith<IllegalArgumentException> {
             validateDayHistorySessionEdit(

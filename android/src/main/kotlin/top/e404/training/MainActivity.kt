@@ -107,7 +107,6 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var editing by rememberSaveable(stateSaver = jsonSaver(Document.serializer().nullable)) { mutableStateOf<Document?>(null) }
-    var selectedDay by rememberSaveable { mutableStateOf<String?>(null) }
     val today = rememberUtc8Today()
     var showGuide by rememberSaveable { mutableStateOf(false) }
     var preparedDate by remember { mutableStateOf<LocalDate?>(null) }
@@ -142,7 +141,7 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
     }
     LaunchedEffect(openWorkout, currentTraining?.id) {
         if (openWorkout) {
-            selectedDay = null
+            viewModel.historyDay = null
             nav.popBackStack(Routes.workout, inclusive = false)
             consumedWorkout()
         }
@@ -193,14 +192,16 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
                     composable(Routes.workout) {
                             when {
                                 workoutTraining != null -> key(workoutTraining.id) { WorkoutScreen(workoutTraining, state, viewModel, permissionRevision) }
-                                completedToday != null -> key(completedToday.id) { CompletedTrainingScreen(completedToday, today, viewModel) }
+                                completedToday != null -> key(completedToday.id) { CompletedTrainingScreen(completedToday, viewModel) {
+                                    viewModel.historyDay = HistoryDay(completedToday.localDate, requireNotNull(state.record(Kind.session, completedToday.id)))
+                                } }
                                 preparedDate != today -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                                 else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Button(onClick = { nav.navigate(Routes.split) }) { Text("配置分化动作") } }
                         }
                     }
                     composable(Routes.history) {
                             Box(Modifier.fillMaxSize()) {
-                                HistoryCalendarScreen(state = state, today = today, viewModel = viewModel, onDay = { date -> selectedDay = date })
+                                HistoryCalendarScreen(state = state, today = today, viewModel = viewModel, onDay = { date -> viewModel.historyDay = HistoryDay(date) })
                                 SnackbarHost(syncSnackbarHostState, Modifier.align(Alignment.BottomCenter))
                             }
                     }
@@ -218,12 +219,8 @@ internal fun TrainingApp(viewModel: TrainingViewModel, permissionRevision: Int, 
     BackHandler(enabled = drawer.isOpen) {
         scope.launch { drawer.close() }
     }
-    selectedDay?.let { date ->
-        DayHistoryDialog(date, today, state, viewModel, onResumeToday = {
-            selectedDay = null
-            viewModel.resumeToday(today)
-            nav.popBackStack(Routes.workout, inclusive = false)
-        }, onDismiss = { selectedDay = null })
+    viewModel.historyDay?.let { day ->
+        day.DayHistoryDialog(today, state, viewModel) { if (viewModel.historyDay === day) viewModel.historyDay = null }
     }
     if (showingSyncConflicts) ConflictResolutionDialog(state, viewModel) { showingSyncConflicts = false }
     editing?.let { source -> ActivityEditor(source, viewModel) { editing = null } }

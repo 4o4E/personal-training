@@ -80,12 +80,16 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
             } else if (!revisionMatches) {
                 conflicts += Conflict(incoming, current ?: Document(incoming.kind, incoming.id, kotlinx.serialization.json.JsonObject(emptyMap()), deleted = true))
             } else {
+                val candidate = if (mutation.restoreSession && current != null && !current.deleted)
+                    mergeImportedSessions(listOf(current), listOf(incoming), replace = true).single()
+                else incoming
                 validateDocument(
-                    incoming, { kind -> list(kind) }, ::get,
+                    candidate, { kind -> list(kind) }, ::get,
                     restoreSession = mutation.restoreSession,
                     requireNewResultTimes = !mutation.restoreSession
                 )
-                accepted += transaction { persist(incoming) }
+                accepted += if (current != null && current.data == candidate.data && current.deleted == candidate.deleted) current
+                    else transaction { persist(candidate) }
             }
         }
         val cursor = revision()
@@ -112,21 +116,9 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
             "版本${backup.formatVersion}数据包不能包含已废弃的 historicalSource.originalText"
         }
         val repairedBackupDocuments = backup.documents.map(::repairHistoricalEquipmentDocument)
-        val imported = mergeImportedSessions(list(includeDeleted = true).map(::repairHistoricalEquipmentDocument), repairedBackupDocuments, replace)
-        val canonicalSessionIds = if (backup.formatVersion >= 5) repairedBackupDocuments
-            .filter { it.kind == Kind.session && !it.deleted && it.isCanonicalSessionDocument() }
-            .mapTo(hashSetOf()) { it.id } else emptySet()
-        val replacedSourceIds = if (replace) repairedBackupDocuments
-            .filter { it.kind == Kind.session && !it.deleted }
-            .flatMap { migrateSessionDocument(it).value<Session>().sourceRecords.map { source -> source.sourceId } }
-            .toMutableSet()
-            .apply {
-                canonicalSessionIds.forEach { id ->
-                    this@Store.get(Kind.session, id)?.takeUnless { it.deleted }?.value<Session>()?.sourceRecords
-                        ?.mapTo(this) { source -> source.sourceId }
-                }
-            } else emptySet()
-        val combined = (list(includeDeleted = true).map(::repairHistoricalEquipmentDocument) + imported).associateBy { it.kind to it.id }
+        val existing = list(includeDeleted = true).map(::repairHistoricalEquipmentDocument)
+        val imported = restoreTrainingDocuments(existing, repairedBackupDocuments, replace)
+        val combined = (existing + imported).associateBy { it.kind to it.id }
             .values.filterNot { it.deleted }.groupBy { it.kind }
         val byKey = imported.associateBy { it.kind to it.id }
         imported.forEach { doc ->
@@ -134,11 +126,10 @@ class Store(dataDirectory: Path, seed: List<Document>) : AutoCloseable {
                 doc,
                 { kind -> combined[kind] ?: emptyList() },
                 { kind, id -> if (kind == doc.kind && id == doc.id) get(kind, id) else byKey[kind to id] ?: get(kind, id) },
-                replacedSourceIds,
-                restoreSession = replace && doc.kind == Kind.session && doc.id in canonicalSessionIds,
+                restoreSession = doc.kind == Kind.session && !doc.deleted,
                 requireNewResultTimes = false
             )
-            if (doc.kind != Kind.session) {
+            if (doc.kind != Kind.session && !doc.kind.isTrainingPlan) {
                 val old = get(doc.kind, doc.id)?.let(::repairHistoricalEquipmentDocument)
                 if (!replace && old != null && (old.data != doc.data || old.deleted != doc.deleted))
                     throw ImportConflict("已有不同内容：${doc.displayName()}；需明确选择替换")

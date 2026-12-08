@@ -30,6 +30,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.serialization.builtins.nullable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,8 +91,6 @@ private fun initialDayDrafts(documents: List<Document>): Map<String, String> = b
                 put(dayField(doc, "notes"), session.notes)
                 session.items.forEach { item ->
                     put(dayField(doc, "item-${item.id}/notes"), item.notes)
-                    put(dayField(doc, "item-${item.id}/exerciseId"), item.exerciseId)
-                    put(dayField(doc, "item-${item.id}/equipmentId"), item.equipmentId.orEmpty())
                 }
                 session.results.forEach { result ->
                     val base = "result-${result.itemId}-${result.setIndex}"
@@ -119,8 +119,20 @@ private fun initialDayDrafts(documents: List<Document>): Map<String, String> = b
     }
 }
 
+/** 日期详情与编辑草稿由 Activity 的 ViewModel 持有；旋转不退出，关闭或取消不写库。 */
+internal class HistoryDay(val date: String, finishedWorkout: Document? = null) {
+    val startEditing = finishedWorkout != null
+    var originals by mutableStateOf(listOfNotNull(finishedWorkout))
+    val editing get() = originals.isNotEmpty()
+    var drafts by mutableStateOf(initialDayDrafts(originals))
+    var workingSession by mutableStateOf<Document?>(null)
+    var removed by mutableStateOf(emptySet<String>())
+    var saving by mutableStateOf(false)
+    var errorMessage by mutableStateOf<String?>(null)
+}
+
 @Composable
-internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, viewModel: TrainingViewModel, onResumeToday: () -> Unit, onDismiss: () -> Unit) {
+internal fun HistoryDay.DayHistoryDialog(today: LocalDate, state: AppData, viewModel: TrainingViewModel, onDismiss: () -> Unit) {
     val day = LocalDate.parse(date)
     val allSessions = remember(state.documents[Kind.session]) { state.records(Kind.session).map { it.value<Session>() } }
     val plans = remember(state.documents[Kind.plan]) { state.records(Kind.plan).map { it.value<Plan>() } }
@@ -138,27 +150,32 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
         (state.records(Kind.session).filter { !it.deleted && it.value<Session>().let { it.results.isNotEmpty() && sessionDate(it) == day } } +
             state.records(Kind.activity).filter { !it.deleted && it.value<ActivityRecord>().let { activity -> !activity.isXiaomiAutoProjection() && activity.localDate == date } })
     }
-    var editing by remember(date) { mutableStateOf(false) }
-    var originals by remember(date) { mutableStateOf(emptyList<Document>()) }
-    var drafts by remember(date) { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var removed by remember(date) { mutableStateOf(emptySet<String>()) }
-    var saving by remember(date) { mutableStateOf(false) }
-    var discardPrompt by remember(date) { mutableStateOf(false) }
+    var discardPrompt by rememberSaveable(date) { mutableStateOf(false) }
     var expandedHealth by remember(date) { mutableStateOf<String?>(null) }
     var expandedHealthDetails by remember(date) { mutableStateOf(false) }
-    var errorMessage by remember(date) { mutableStateOf<String?>(null) }
-    val visibleDocuments = if (editing) originals else currentDocuments
-    val dirty = remember(drafts, removed, originals) { originals.any { dayDocumentKey(it) in removed || docChanged(it, drafts) } }
+    val visibleDocuments = if (!editing) currentDocuments else workingSession?.let(::listOf) ?: originals
+    val dirty = editing && (workingSession?.let { it.data != originals.single().data } == true ||
+        visibleDocuments.any { dayDocumentKey(it) in removed || docChanged(it, drafts) })
+    fun reviseSession(doc: Document, revised: Session) {
+        val before = originals.single().value<Session>()
+        val used = revised.items.mapTo(hashSetOf()) { it.exerciseId }
+        val kept = revised.exercises.filter { ex -> ex.id in used || before.exercises.any { it.id == ex.id } }
+        val next = doc.copy(data = document(Kind.session, doc.id, revised.copy(exercises = kept)).data)
+        val oldFields = initialDayDrafts(listOf(doc))
+        val nextFields = initialDayDrafts(listOf(next))
+        drafts = nextFields + drafts.filter { (key, value) -> key in nextFields && value != oldFields[key] }
+        workingSession = next
+        errorMessage = null
+    }
     fun update(doc: Document, field: String, value: String) { drafts = drafts + (dayField(doc, field) to value); errorMessage = null }
     fun beginEditing(kind: Kind) {
         originals = currentDocuments.filter { it.kind == kind }
         drafts = initialDayDrafts(originals)
         removed = emptySet()
-        editing = true
         errorMessage = null
     }
     fun abandonEditing() {
-        editing = false
+        workingSession = null
         originals = emptyList()
         drafts = emptyMap()
         removed = emptySet()
@@ -168,7 +185,7 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
         BoxWithConstraints(Modifier.systemBarsPadding().imePadding()) {
             Surface(Modifier.widthIn(max = 560.dp).fillMaxWidth().heightIn(max = maxHeight * 0.9f).padding(horizontal = 16.dp), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (editing && originals.firstOrNull()?.kind == Kind.session) "$date 继续训练" else "$date 运动记录", style = MaterialTheme.typography.titleLarge)
+                Text(if (editing && originals.firstOrNull()?.kind == Kind.session) "$date 编辑训练" else "$date 运动记录", style = MaterialTheme.typography.titleLarge)
                 LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(bottom = 4.dp)) {
                     if (!editing) healthDateDetails(state, day, expandedHealthDetails, { expandedHealthDetails = it }, expandedHealth) { expandedHealth = it }
                     if (!editing) previews.forEachIndexed { index, preview ->
@@ -181,7 +198,9 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
                                 if (editing && !saving) TextButton(onClick = { removed = removed - dayDocumentKey(original) }) { Text("撤销删除") }
                             }
                         } else when (original.kind) {
-                            Kind.session -> SessionDraftCard(original, drafts, state, state.health, viewModel, editing && !saving, ::update, onDelete = { removed = removed + dayDocumentKey(original) })
+                            Kind.session -> SessionDraftCard(original, drafts, state, state.health, viewModel, editing && !saving, ::update,
+                                onRevise = { reviseSession(original, it) }, baseline = originals.firstOrNull { it.id == original.id },
+                                onDelete = { removed = removed + dayDocumentKey(original) })
                             Kind.activity -> ActivityDraftCard(original, drafts, state.health, editing && !saving, ::update, onDelete = { removed = removed + dayDocumentKey(original) })
                             else -> Unit
                         }
@@ -190,17 +209,17 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
                 errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     if (editing) {
-                        TextButton(enabled = !saving, onClick = { abandonEditing() }) { Text("取消") }
+                        TextButton(enabled = !saving, onClick = { if (startEditing) onDismiss() else abandonEditing() }) { Text("取消") }
                         TextButton(enabled = !saving, onClick = {
                             try {
-                                val changes = originals.mapNotNull { doc ->
-                                    if (dayDocumentKey(doc) in removed) doc.copy(deleted = true)
-                                    else buildChangedDocument(doc, drafts, state)
+                                val changes = visibleDocuments.mapNotNull { doc ->
+                                    if (dayDocumentKey(doc) in removed) originals.single { dayDocumentKey(it) == dayDocumentKey(doc) }.copy(deleted = true)
+                                    else buildChangedDocument(doc, drafts) ?: workingSession?.takeIf { it.id == doc.id }
                                 }
                                 saving = true
                                 viewModel.saveDayHistory(originals, changes, {
                                     saving = false
-                                    abandonEditing()
+                                    if (startEditing) onDismiss() else abandonEditing()
                                 }, { message -> saving = false; errorMessage = message })
                             } catch (failure: IllegalArgumentException) {
                                 saving = false; errorMessage = failure.message ?: "请检查输入内容"
@@ -211,8 +230,8 @@ internal fun DayHistoryDialog(date: String, today: LocalDate, state: AppData, vi
                     } else {
                         if (currentDocuments.any { it.kind == Kind.activity })
                             TextButton(onClick = { beginEditing(Kind.activity) }) { Text("编辑其他运动") }
-                        if (currentDocuments.any { it.kind == Kind.session })
-                            TextButton(onClick = { if (day == today) onResumeToday() else beginEditing(Kind.session) }) { Text("继续训练") }
+                        if (currentDocuments.any { it.kind == Kind.session && it.value<Session>().status != "active" })
+                            TextButton(onClick = { beginEditing(Kind.session) }) { Text("编辑") }
                     }
             }
         }
@@ -229,11 +248,7 @@ private fun docChanged(doc: Document, fields: Map<String, String>) = when (doc.k
     Kind.session -> {
         val session = doc.value<Session>()
         fields[dayField(doc, "notes")] != session.notes ||
-            session.items.any { item ->
-                fields[dayField(doc, "item-${item.id}/notes")] != item.notes ||
-                    fields[dayField(doc, "item-${item.id}/exerciseId")] != item.exerciseId ||
-                    fields[dayField(doc, "item-${item.id}/equipmentId")] != item.equipmentId.orEmpty()
-            } ||
+            session.items.any { item -> fields[dayField(doc, "item-${item.id}/notes")] != item.notes } ||
             session.results.any { result ->
             val base = "result-${result.itemId}-${result.setIndex}"
             if (result.segments.isEmpty()) {
@@ -259,13 +274,12 @@ private fun docChanged(doc: Document, fields: Map<String, String>) = when (doc.k
     else -> false
 }
 
-private fun buildChangedDocument(doc: Document, fields: Map<String, String>, state: AppData): Document? = when (doc.kind) {
+private fun buildChangedDocument(doc: Document, fields: Map<String, String>): Document? = when (doc.kind) {
     Kind.session -> {
         val original = doc.value<Session>()
         val results = original.results.map { result ->
             val base = "result-${result.itemId}-${result.setIndex}"
-            val item = original.items.firstOrNull { it.id == result.itemId }
-            val measurement = targetMeasurement(item?.sets?.getOrNull(result.setIndex), if (result.seconds != null) "seconds" else "reps")
+            val measurement = if (result.seconds != null) "seconds" else "reps"
             if (result.segments.isEmpty()) result.copy(
                 reps = if (measurement == "reps") draftOptionalInt(fields, doc, "$base/reps", "次数", result.reps) else result.reps,
                 seconds = if (measurement == "seconds") draftOptionalInt(fields, doc, "$base/seconds", "时长", result.seconds) else result.seconds,
@@ -281,20 +295,10 @@ private fun buildChangedDocument(doc: Document, fields: Map<String, String>, sta
             }
         }
         val items = original.items.map { item ->
-            val exerciseId = fields[dayField(doc, "item-${item.id}/exerciseId")] ?: item.exerciseId
-            val equipmentId = fields[dayField(doc, "item-${item.id}/equipmentId")].orEmpty().ifBlank { null }
-            item.copy(
-                exerciseId = exerciseId,
-                equipmentId = equipmentId,
-                notes = fields[dayField(doc, "item-${item.id}/notes")] ?: item.notes
-            )
+            item.copy(notes = fields[dayField(doc, "item-${item.id}/notes")] ?: item.notes)
         }
-        val addedExercises = items.map { it.exerciseId }.distinct()
-            .filterNot { id -> original.exercises.any { it.id == id } }
-            .map { id -> requireNotNull(state.record(Kind.exercise, id)?.value<Exercise>()) { "订正动作资料不存在" } }
         val updated = original.copy(
             items = items,
-            exercises = original.exercises + addedExercises,
             results = results,
             notes = fields[dayField(doc, "notes")] ?: original.notes
         )
@@ -332,29 +336,34 @@ private fun loadFromDraft(value: String?, unit: String?, original: Load?): Load?
 @Composable
 private fun SessionDraftCard(
     doc: Document, fields: Map<String, String>, state: AppData, health: HealthUiState,
-    viewModel: TrainingViewModel, editing: Boolean, update: (Document, String, String) -> Unit, onDelete: () -> Unit
+    viewModel: TrainingViewModel, editing: Boolean, update: (Document, String, String) -> Unit,
+    onRevise: (Session) -> Unit, baseline: Document?, onDelete: () -> Unit
 ) {
     val session = doc.value<Session>()
     val canEdit = editing && session.status != "active"
-    var selectingCorrection by remember(doc.id) { mutableStateOf<String?>(null) }
-    var correctingExercise by remember(doc.id) { mutableStateOf<Exercise?>(null) }
-    var correctingItemId by remember(doc.id) { mutableStateOf<String?>(null) }
+    var selectingCorrection by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
+    var correctingExercise by rememberSaveable(doc.id, stateSaver = jsonSaver(Exercise.serializer().nullable)) { mutableStateOf<Exercise?>(null) }
+    var correctingItemId by rememberSaveable(doc.id) { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxWidth().padding(4.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(sessionTrainingLabels(session).joinToString("、"), style = MaterialTheme.typography.titleMedium)
         historyTimeRange(session.startedAt, session.endedAt)?.let { Text(it) }
         Text("状态：${sessionStatusText(session.status)}")
         Text("开始时计划：${session.snapshot?.name ?: "未记录"}", style = MaterialTheme.typography.bodySmall)
         session.items.forEach { item ->
-            val exerciseId = fields[dayField(doc, "item-${item.id}/exerciseId")] ?: item.exerciseId
+            val exerciseId = item.exerciseId
             val exercise = state.record(Kind.exercise, exerciseId)?.value<Exercise>()
                 ?: session.exercises.firstOrNull { it.id == exerciseId }
             val results = session.results.filter { it.itemId == item.id }.sortedBy { it.setIndex }
-            val equipmentId = fields[dayField(doc, "item-${item.id}/equipmentId")].orEmpty().ifBlank { null }
-            if (results.isNotEmpty()) {
+            if (results.isNotEmpty() || canEdit) {
                 Text(exercise?.name ?: "动作", style = MaterialTheme.typography.labelLarge)
+                if (canEdit && exercise != null) HistoryPlanItem(session, item, exercise, state, viewModel, onRevise)
                 results.forEach { result ->
                     val base = "result-${result.itemId}-${result.setIndex}"
-                    val measurement = targetMeasurement(item.sets.getOrNull(result.setIndex), if (result.seconds != null) "seconds" else "reps")
+                    if (canEdit) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("第 ${result.setIndex + 1} 组")
+                        TextButton({ onRevise(session.copy(results = session.results - result)) }) { Text("撤销完成") }
+                    }
+                    val measurement = if (result.seconds != null) "seconds" else "reps"
                     if (canEdit) Text(historyResultText(result), style = MaterialTheme.typography.bodySmall)
                     if (canEdit && result.segments.isEmpty()) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -373,6 +382,32 @@ private fun SessionDraftCard(
                         }
                     } else Text(historyResultText(result), style = MaterialTheme.typography.bodySmall)
                 }
+                if (canEdit && item.id !in session.skippedItems) {
+                    var supplement by rememberSaveable(item.id) { mutableStateOf<Int?>(null) }
+                    item.sets.forEachIndexed { index, _ ->
+                        if (results.none { it.setIndex == index }) TextButton({ supplement = index }) { Text("补记第 ${index + 1} 组") }
+                    }
+                    supplement?.let { index ->
+                        val old = baseline?.value<Session>()?.results?.singleOrNull { it.itemId == item.id && it.setIndex == index }
+                        val source = session.sourceRecords.singleOrNull { item.id in it.itemIds }
+                        val end = source?.endedAt ?: session.endedAt
+                        val start = source?.startedAt ?: session.startedAt
+                        var time by rememberSaveable(item.id, index) { mutableStateOf(showInstant(old?.completedAt ?: end ?: start)) }
+                        FormDialog("补记第 ${index + 1} 组", { supplement = null }, {
+                            viewModel.action {
+                                val at = if (old != null) old.completedAt else requireNotNull(parseInstant(time)) { "请选择实际完成时间" }
+                                require(at == null || ((start == null || at >= start) && (end == null || at <= end))) { "完成时间须在训练区间内" }
+                                val target = item.sets[index]
+                                val result = old ?: SetResult(item.id, index, target.reps, target.seconds, target.load, target.side, at)
+                                onRevise(session.copy(results = session.results + result))
+                                supplement = null
+                            }
+                        }) {
+                            if (old == null) ActivityDateTimeField("完成时间", time, session.localDate) { time = it }
+                            else Text(historyResultText(old))
+                        }
+                    }
+                }
             }
             if (canEdit) TextButton(onClick = { correctingItemId = item.id; selectingCorrection = item.id }) {
                 Text("订正实际动作")
@@ -390,8 +425,7 @@ private fun SessionDraftCard(
                 FormDialog("订正实际动作", {
                     correctingExercise = null; correctingItemId = null
                 }, {
-                    update(doc, "item-${item.id}/exerciseId", selected.id)
-                    update(doc, "item-${item.id}/equipmentId", equipmentId.takeIf { selected.id == exerciseId }.orEmpty())
+                    onRevise(correctSessionExercise(session, item.id, selected, item.equipmentId.takeIf { selected.id == exerciseId }))
                     correctingExercise = null; correctingItemId = null
                 }) {
                     Text("保留本次所有组数、读数和真实完成时间；不修改开始时计划。", style = MaterialTheme.typography.bodySmall)
@@ -404,6 +438,7 @@ private fun SessionDraftCard(
                 singleLine = false
             ) else if (item.notes.isNotBlank()) Text("${exercise?.name ?: "动作"}备注：${item.notes}")
         }
+        if (canEdit) HistoryAddItem(session, state, viewModel, onRevise)
         if (canEdit) TextInput("训练反馈（可空）", fields[dayField(doc, "notes")].orEmpty(), { update(doc, "notes", it) }, singleLine = false)
         else if (session.notes.isNotBlank()) Text("反馈：${session.notes}")
         val summary = remember(session) { summarizeHistory(listOf(session)) }

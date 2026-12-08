@@ -113,8 +113,8 @@ def parser():
 def run(args, client):
     if args.command in ("put", "delete", "sync", "import", "upload", "health-collect"):
         capabilities = client.request("GET", "/v1/capabilities")
-        if (capabilities.get("formatVersion"), capabilities.get("backupFormatVersion"), capabilities.get("healthApiVersion")) != (7, 7, 1):
-            raise ValueError("后端格式不匹配，未写入；请配套升级至 v7")
+        if (capabilities.get("formatVersion"), capabilities.get("backupFormatVersion"), capabilities.get("healthApiVersion")) != (8, 8, 1):
+            raise ValueError("后端格式不匹配，未写入；请配套升级至 v8")
     if args.command == "list":
         query = {"includeDeleted": str(args.include_deleted).lower()}
         if args.kind:

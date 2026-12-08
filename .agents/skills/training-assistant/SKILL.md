@@ -70,7 +70,7 @@ python scripts/training.py put activity <活动ID> --file <资料JSON> --base-re
 
 ## 健康数据与服务器采集
 
-健康操作与 Android 共用受鉴权 `/v1` API 和 token。读取 `GET /v1/capabilities` 确认 `formatVersion=7`、`backupFormatVersion=7` 和 `healthApiVersion=1`；不匹配时停止写入并提示配套升级。
+健康操作与 Android 共用受鉴权 `/v1` API 和 token。读取 `GET /v1/capabilities` 确认 `formatVersion=8`、`backupFormatVersion=8` 和 `healthApiVersion=1`；不匹配时停止写入并提示配套升级。
 
 
 从本目录使用现有 `scripts/training.py`，凭据继续由 `TRAINING_URL` 与 `TRAINING_TOKEN` / `TRAINING_TOKEN_FILE` 提供。每条命令只返回对应接口的JSON；`health-records` 每次仅读取一页，不自动遍历后续游标。
@@ -96,9 +96,9 @@ python scripts/training.py health-records --date 2026-10-27 --dataset heartRate 
 ## 资料与备份
 
 - 器械与动作图片先 `upload`，再保存 `media` 文档并更新使用者引用。素材使用新的不可变文件名，避免覆盖仍被旧资料使用的文件。
-- 完整训练导出含版本化 `data.json` 和 `media/`，不包含 token、手机授权和后端连接配置。当前格式为 v6，读取兼容 v1–v5；v1–v4 历史来源归并规则不变，v5 canonical 每日训练保持原内容和明确恢复/冲突约束。完整后端 ZIP 的健康清单位于 `data.json.healthManifest`，逐条记录另存为 `health.jsonl`；只有 `scope=complete` 才可称完整健康备份。手机导出范围必须按清单说明，不能当作完整后端备份。完整健康资料须在线经既有 `/v1/export`、`/v1/import?replace=false|true` 迁移，替换前必须取得明确授权。
+- 完整训练导出含版本化 `data.json` 和 `media/`，不包含 token、手机授权和后端连接配置。当前格式为 v8，兼容无饮食记录的 v1–v7。训练记录合并，计划保留最后修改的完整版本。完整后端 ZIP 的健康清单位于 `data.json.healthManifest`，逐条记录另存为 `health.jsonl`；只有 `scope=complete` 才可称完整健康备份。手机导出范围按清单说明。完整健康资料须在线经 `/v1/export`、`/v1/import?replace=false|true` 迁移，采用备份冲突读数或覆盖健康资料前须取得明确授权。
 
-- 历史来源合并仅限用户明确授权的 `record/1012.md`、`1013.md`、`1014.md`、`1015.md`、`1019.md`、`1020.md`、`1021.md` 和 `1026.md`；将它们作为历史会话合并导入，使用 `replace=false`。`sourceRecords` 只保留必要原事实及来源原反馈，不复制完成组或来源正文；重复旧来源导入不覆盖canonical根级用户反馈。v5 canonical每日训练仍按原规则要求用户明确选择整日恢复。
+- 历史来源合并仅限用户明确授权的 `record/1012.md`、`1013.md`、`1014.md`、`1015.md`、`1019.md`、`1020.md`、`1021.md` 和 `1026.md`；将它们作为历史会话合并导入，使用 `replace=false`。`sourceRecords` 只保留必要原事实及来源原反馈，不复制完成组或来源正文；重复旧来源导入不覆盖 canonical 根级用户反馈，也不移除后来追加的动作或实绩。
 - 本轮另行指定的活动来源是2026-10-22羽毛球7200秒（备注保留“约”）及2026-10-17徒步12040米、13854秒。它们是明确导入的独立`activity`记录，使用稳定`sourceId`和明确的读取修订号，遇到不同revision冲突时保留两份内容并由用户明确选择；不能把后续小米自动摘要合并为活动更新或误滤徒步。此授权不扩大上述历史会话来源范围，本轮不创建导入生产脚本。
 - 导入前结合当时训练安排、实际动作及训练部位确定分类，写入 `splitSlotName` 后再提交。能够明确归入推、拉、腿的记录保存对应分类；确实无法明确归类的混合训练才保存空值。原始文件没有分类字段不代表自由锻炼。提交前逐日核对分类与实际组数，提交后核对接口及手机日历。
 - 生产训练迁移须等应用与后端更新后，由主助手按指定数据单独执行；v1、v2读取时清理废弃的`historicalSource.originalText`，v3、v4拒绝该字段，v5强制canonical每日格式。健康缓存与记录位于独立缓存，不进入普通训练documents；按Room非破坏性迁移保留既有离线资料。

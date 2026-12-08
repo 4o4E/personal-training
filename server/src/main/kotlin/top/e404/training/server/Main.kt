@@ -135,7 +135,11 @@ fun Application.trainingApplication(
                 put("/documents/{kind}/{id}") {
                     val mutation = call.receive<Mutation>()
                     require(mutation.document.kind.name == call.parameters["kind"] && mutation.document.id == call.parameters["id"]) { "路径与资料标识不一致" }
-                    val response = withContext(Dispatchers.IO) { store.sync(SyncRequest(mutations = listOf(mutation))) }
+                    val response = withContext(Dispatchers.IO) {
+                        val doc = mutation.document
+                        val edit = if (mutation.restoreSession) mutation else mutation.copy(document = doc.stampPlanEdit(store.get(doc.kind, doc.id)))
+                        store.sync(SyncRequest(mutations = listOf(edit)))
+                    }
                     call.respond(if (response.conflicts.isEmpty()) HttpStatusCode.OK else HttpStatusCode.Conflict, response)
                 }
                 delete("/documents/{kind}/{id}") {
@@ -144,7 +148,7 @@ fun Application.trainingApplication(
                     val base = call.request.queryParameters["revision"]!!.toLong()
                     val old = withContext(Dispatchers.IO) { store.get(kind, id) }
                     if (old == null) call.respond(HttpStatusCode.NotFound, ApiError("资料不存在")) else {
-                        val response = withContext(Dispatchers.IO) { store.sync(SyncRequest(mutations = listOf(Mutation(old.copy(deleted = true), base)))) }
+                        val response = withContext(Dispatchers.IO) { store.sync(SyncRequest(mutations = listOf(Mutation(old.copy(deleted = true).stampPlanEdit(old), base)))) }
                         call.respond(if (response.conflicts.isEmpty()) HttpStatusCode.OK else HttpStatusCode.Conflict, response)
                     }
                 }

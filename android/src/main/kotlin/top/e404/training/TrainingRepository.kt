@@ -60,18 +60,11 @@ internal fun validateDayHistorySessionEdit(original: Document, changed: Document
     val before = original.value<Session>()
     val after = changed.value<Session>()
     require(before.status != "active" && after.status == before.status) { "正在进行的训练请在训练页面修改" }
-    require(after.copy(items = before.items, exercises = before.exercises, notes = before.notes, results = before.results) == before) {
-        "历史编辑不能改写训练计划或会话信息"
+    require(after.copy(items = before.items, exercises = before.exercises, skippedItems = before.skippedItems,
+        sourceRecords = before.sourceRecords, notes = before.notes, results = before.results) == before) {
+        "编辑不能改变开始时计划、训练状态或起止时间"
     }
-    require(after.results.size == before.results.size) { "历史编辑不能增删完成组" }
-    require(after.items.size == before.items.size && after.items.map { it.id } == before.items.map { it.id }) {
-        "历史编辑不能增删或重排训练动作"
-    }
-    before.items.zip(after.items).forEach { (old, next) ->
-        require(next.copy(exerciseId = old.exerciseId, equipmentId = old.equipmentId, notes = old.notes) == old) {
-            "历史编辑不能改写原始组目标"
-        }
-    }
+    // 来源归属、已有动作说明、目标和完成时间同时由两端的 validateDocument 校验。
     require(after.exercises.size >= before.exercises.size &&
         after.exercises.take(before.exercises.size).map { it.id } == before.exercises.map { it.id }) {
         "历史编辑不能删除或重排动作说明"
@@ -81,22 +74,16 @@ internal fun validateDayHistorySessionEdit(original: Document, changed: Document
     before.exercises.forEachIndexed { index, exercise ->
         require(normalized(after.exercises[index]) == normalized(exercise)) { "历史编辑不能改写已有动作说明" }
     }
-    val changedExerciseIds = before.items.zip(after.items)
-        .filter { (old, next) -> old.exerciseId != next.exerciseId }
-        .mapTo(hashSetOf()) { it.second.exerciseId }
-    require(after.exercises.drop(before.exercises.size).all { it.id in changedExerciseIds }) {
+    val usedExercises = after.items.mapTo(hashSetOf()) { it.exerciseId }
+    require(after.exercises.drop(before.exercises.size).all { it.id in usedExercises }) {
         "历史编辑不能添加无关动作说明"
     }
-    val itemById = before.items.associateBy { it.id }
-    val exerciseById = before.exercises.associateBy { it.id }
-    before.results.zip(after.results).forEach { (old, next) ->
-        require(old.itemId == next.itemId && old.setIndex == next.setIndex &&
-            old.side == next.side && old.completedAt == next.completedAt &&
+    val previousResults = before.results.associateBy { it.itemId to it.setIndex }
+    after.results.forEach { next ->
+        val old = previousResults[next.itemId to next.setIndex] ?: return@forEach
+        require(old.side == next.side && old.completedAt == next.completedAt &&
             old.segments.size == next.segments.size) { "历史编辑不能改变组身份、时间或分段数量" }
-        val item = requireNotNull(itemById[old.itemId]) { "完成组动作不存在" }
-        val exercise = requireNotNull(exerciseById[item.exerciseId]) { "完成组动作说明不存在" }
-        val measurement = targetMeasurement(item.sets.getOrNull(old.setIndex), exercise.measurement)
-        if (measurement == "seconds") {
+        if (old.seconds != null) {
             require(old.reps == next.reps && old.segments.isEmpty() && next.segments.isEmpty()) { "该动作按时长记录" }
         } else require(old.seconds == next.seconds) { "该动作按次数记录" }
         old.segments.zip(next.segments).forEach { (oldSegment, nextSegment) ->
@@ -385,7 +372,7 @@ class TrainingRepository(
             val acknowledgedOnly = old != null && old.document.data == original.data && old.document.deleted == original.deleted
             val base = if (acknowledgedOnly) old!!.document.revision else original.revision
             val remote = old?.remote ?: old?.document?.takeIf { it.revision != base }
-            val entry = Cached(document.copy(revision = base), true, remote)
+            val entry = Cached(document.stampPlanEdit(old?.document).copy(revision = base), true, remote)
             dao.put(entry.row()); install(listOf(entry))
             clearInactiveTimer()
         }
@@ -425,7 +412,7 @@ class TrainingRepository(
                 val acknowledgedOnly = old != null &&
                     old.document.data == original.data && old.document.deleted == original.deleted
                 val base = if (acknowledgedOnly) old!!.document.revision else original.revision
-                Cached(changed.copy(revision = base), true, old?.remote ?: old?.document?.takeIf { it.revision != base })
+                Cached(changed.stampPlanEdit(original).copy(revision = base), true, old?.remote ?: old?.document?.takeIf { it.revision != base })
             }
             entries.forEach { entry ->
                 validateDocument(entry.document, ::list, ::lookup)
@@ -466,12 +453,14 @@ class TrainingRepository(
             val overrides = previousArrangement.nextOverrides.filter { (programId, override) ->
                 availablePrograms[programId]?.slots?.any { it.id == override.slotId } == true
             }
-            val arrangement = previousArrangement.copy(
+            val cleaned = previousArrangement.copy(
                 programId = previousArrangement.programId?.takeIf { it in availablePrograms },
                 selectedPlans = selected,
                 nextOverrides = overrides
             )
-            val arrangementDocument = document(Kind.arrangement, "current", arrangement)
+            val arrangementDocument = document(Kind.arrangement, "current", cleaned)
+                .stampPlanEdit(document(Kind.arrangement, "current", previousArrangement))
+            val arrangement = arrangementDocument.value<Arrangement>()
             val complete = combined + (arrangementDocument.key() to arrangementDocument)
             val all = if (arrangementCloudRead) listOf(round, arrangementDocument) else listOf(round)
             all.forEach { value ->
@@ -480,7 +469,8 @@ class TrainingRepository(
             val migrationChanged = !arrangementCloudRead && arrangement != previousArrangement
             val entries = all.map { doc ->
                 val old = cache[doc.key()]
-                Cached(doc.copy(revision = old?.document?.revision ?: 0), true, old?.remote)
+                Cached((if (doc.kind == Kind.program) doc.stampPlanEdit(old?.document) else doc)
+                    .copy(revision = old?.document?.revision ?: 0), true, old?.remote)
             }
             database.withTransaction {
                 dao.putAll(entries.map { it.row() })
@@ -500,7 +490,8 @@ class TrainingRepository(
     private suspend fun saveArrangement(update: (Arrangement) -> Arrangement) {
         val old = _data.value.record(Kind.arrangement, "current")
         val current = _data.value.arrangement ?: Arrangement()
-        val changed = update(current).copy(id = "current")
+        val changed = document(Kind.arrangement, "current", update(current).copy(id = "current"))
+            .stampPlanEdit(document(Kind.arrangement, "current", current)).value<Arrangement>()
         if (!arrangementCloudRead) {
             gate.withLock {
                 dao.putValue(LocalValue("arrangement-migration", wireJson.encodeToString(changed)))
@@ -577,7 +568,7 @@ class TrainingRepository(
             }
             val entries = listOf(deleted, arrangementDocument).map { doc ->
                 val old = cache[doc.key()]
-                Cached(doc.copy(revision = old?.document?.revision ?: 0), true, old?.remote)
+                Cached(doc.stampPlanEdit(old?.document).copy(revision = old?.document?.revision ?: 0), true, old?.remote)
             }
             database.withTransaction { dao.putAll(entries.map { it.row() }) }
             install(entries)
@@ -589,7 +580,7 @@ class TrainingRepository(
 
     /** 实际组与计时在同一事务内更新；读取和修改也在同一锁内，快速连续操作不会互相覆盖。 */
     private suspend fun persistSession(session: Session, timer: TimerState?, updatedAt: Long? = null) {
-        val doc = document(Kind.session, session.id, session)
+        val doc = document(Kind.session, session.id, session).stampPlanEdit(lookup(Kind.session, session.id))
         validateDocument(doc, ::list, ::lookup)
         val old = cache[doc.key()]
         val changed = old?.document?.data != doc.data
@@ -767,36 +758,6 @@ class TrainingRepository(
         if (changedData) enqueueSync()
     }
 
-    suspend fun resumeToday(date: java.time.LocalDate) = withContext(Dispatchers.IO) {
-        prepareToday(date)
-        val id = dailySessionId(date)
-        var changed = false
-        gate.withLock {
-            val savedDocument = lookup(Kind.session, id)?.takeUnless { it.deleted }
-            val saved = savedDocument?.value<Session>()
-            val prepared = _preparedTraining.value?.takeIf { it.id == id }
-            val session = if (saved != null && (saved.status == "active" || saved.results.isNotEmpty()))
-                saved else prepared ?: saved ?: throw IllegalArgumentException("当天训练尚未准备好")
-            if (session.results.isEmpty()) {
-                _preparedTraining.value = if (session.status == "active") session else
-                    session.copy(status = "active", endedAt = null)
-                clearInactiveTimer()
-            } else if (session.status != "active") {
-                val resumed = session.copy(status = "active", endedAt = null)
-                val timer = _timer.value?.takeUnless { it.sessionId == id }
-                persistSession(resumed, timer, updatedAt = System.currentTimeMillis())
-                _preparedTraining.value = resumed
-                changed = true
-            } else {
-                _preparedTraining.value = session
-                if (session.results.isNotEmpty()) {
-                    dao.putValue(LocalValue(workoutActivityKey(id), System.currentTimeMillis().toString()))
-                }
-            }
-            reconcileWorkoutDeadlineLocked(System.currentTimeMillis())
-        }
-        if (changed) enqueueSync()
-    }
     suspend fun updateSession(id: String, update: (Session, TimerState?) -> Pair<Session, TimerState?>) = withContext(Dispatchers.IO) {
         var completedOverride: Pair<String, String>? = null
         var persisted = false
@@ -811,7 +772,7 @@ class TrainingRepository(
                 saved != null -> saved
                 else -> requireNotNull(prepared) { "训练不存在" }
             }
-            require(current.status == "active") { "请先继续训练" }
+            require(current.status == "active") { "训练已结束，请从完成页编辑" }
             val currentTimer = _timer.value
             val sessionTimer = currentTimer?.takeIf { it.sessionId == id }
             val operationAt = System.currentTimeMillis()
@@ -839,7 +800,7 @@ class TrainingRepository(
                     val items = next.items.filterNot { it.id in next.skippedItems }
                     val revised = program.copy(slots = program.slots.map { slot -> if (slot.id == snapshot.slotId)
                         slot.copy(start = SlotStart(items, snapshot.gymId, next.localDate, operationAt, snapshot.notes)) else slot })
-                    val doc = document(Kind.program, program.id, revised).copy(revision = programDoc.revision)
+                    val doc = document(Kind.program, program.id, revised).stampPlanEdit(programDoc, operationAt).copy(revision = programDoc.revision)
                     validateDocument(doc, ::list, ::lookup)
                     val entry = Cached(doc, true, cache[doc.key()]?.remote)
                     dao.put(entry.row()); install(listOf(entry))
@@ -866,7 +827,7 @@ class TrainingRepository(
             val original = requireNotNull(lookup(Kind.session, sessionId)) { "训练不存在" }
             require(!original.deleted) { "训练记录不存在" }
             val current = original.value<Session>()
-            require(current.status == "active") { "请先继续训练" }
+            require(current.status == "active") { "训练已结束，请从完成页编辑" }
             val resultIndex = current.results.indexOfFirst { it.itemId == itemId && it.setIndex == setIndex }
             require(resultIndex >= 0) { "完成组不存在" }
             val oldResult = current.results[resultIndex]
@@ -1172,7 +1133,7 @@ class TrainingRepository(
                 .firstOrNull { it.kind == Kind.arrangement && it.id == "current" }
             if (remoteArrangement != null) {
                 val migration = _data.value.pendingArrangementMigration
-                if (arrangementMigrationDirty && migration != null) {
+                if (arrangementMigrationDirty && migration != null && migration != remoteArrangement.value<Arrangement>()) {
                     val local = document(Kind.arrangement, "current", migration).copy(revision = remoteArrangement.revision)
                     val conflict = Cached(local, true, remoteArrangement)
                     gate.withLock {
@@ -1183,7 +1144,15 @@ class TrainingRepository(
                 clearPendingArrangementMigration(clearLegacy = true)
             } else if (request.cursor == 0L && _data.value.record(Kind.arrangement, "current") == null) {
                 val migration = _data.value.pendingArrangementMigration
-                if (migration != null) saveArrangement { migration }
+                if (migration != null) {
+                    val migrated = document(Kind.arrangement, "current", migration)
+                    gate.withLock {
+                        val entry = Cached(migrated, true)
+                        dao.put(entry.row()); install(listOf(entry))
+                    }
+                    clearPendingArrangementMigration(clearLegacy = true)
+                    enqueueSync()
+                }
             }
             _data.update { it.copy(syncMessage = "数据已同步，正在检查自建素材", mediaSyncStatus = MediaSyncStatus.checking) }
             val missingMedia = gate.withLock {
@@ -1679,9 +1648,15 @@ class TrainingRepository(
     }
 
 
+    private fun localBackupDocuments(): List<Document> {
+        val pending = _data.value.pendingArrangementMigration?.takeUnless { arrangementCloudRead }
+        val docs = cache.values.map { it.document }
+        return if (pending == null) docs else docs.filterNot { it.kind == Kind.arrangement } +
+            document(Kind.arrangement, "current", pending)
+    }
     suspend fun export(output: OutputStream) = withContext(Dispatchers.IO) {
         initialize()
-        val backupParts = gate.withLock { cache.values.map { it.document } }
+        val backupParts = gate.withLock { localBackupDocuments() }
         val exportable = dao.allHealthDetailStates()
         val allowed = exportable.mapTo(hashSetOf()) { "${it.localDate}/${it.dataset}/${it.revision}" }
         val records = dao.allHealthRecords().filter { "${it.localDate}/${it.dataset}/${it.revision}" in allowed }
@@ -1711,7 +1686,10 @@ class TrainingRepository(
     suspend fun restoreCompleteBackup(input: InputStream, replace: Boolean) = withContext(Dispatchers.IO) {
         val connection = vault.load()
         require(connection.configured) { "完整健康备份必须连接配套后端在线恢复；本机资料保持不变" }
-        checkCapabilities(connection)
+        sync()
+        require(gate.withLock { pending.isEmpty() && conflicting.isEmpty() }) {
+            "请先完成手机资料同步并处理冲突，再恢复完整备份"
+        }
         val response = client.post("${connection.url}/v1/import") {
             bearerAuth(connection.token)
             url { parameters.append("replace", replace.toString()) }
@@ -1763,24 +1741,15 @@ class TrainingRepository(
                 "完整健康备份必须连接配套后端并在线恢复；本机训练资料尚未修改"
             }
             gate.withLock {
-                val incomingSessions = backup.documents.filter { it.kind == Kind.session }.map(::repairHistoricalEquipmentDocument)
-                val mergedSessions = mergeImportedSessions(
-                    existing = cache.values.map { repairHistoricalEquipmentDocument(it.document) }.filter { it.kind == Kind.session },
-                    incoming = incomingSessions,
-                    replace = replace
+                val existingDocs = localBackupDocuments().map(::repairHistoricalEquipmentDocument)
+                val docsToImport = restoreTrainingDocuments(
+                    existingDocs, backup.documents.map(::repairHistoricalEquipmentDocument), replace
                 )
-                val docsToImport = (backup.documents.filterNot { it.kind == Kind.session } + mergedSessions)
-                    .map(::repairHistoricalEquipmentDocument)
-                val replacementSessionIds = if (replace && backup.formatVersion >= 5)
-                    incomingSessions.filterNot { it.deleted }.mapTo(hashSetOf()) { it.id }
-                else emptySet()
-                val replaceSourceIdsByDate = if (replace) incomingSessions.filterNot { it.deleted }
-                    .map { migrateSessionDocument(it).value<Session>() }
-                    .groupBy { it.localDate }
-                    .mapValues { (_, sessions) -> sessions.flatMapTo(linkedSetOf()) { it.sourceRecords.map(SessionSource::sourceId) } }
-                else emptyMap()
+                val restoredSessions = docsToImport.filter { it.kind == Kind.session && !it.deleted }.mapTo(hashSetOf()) { it.id }
+                val restoredArrangement = docsToImport.singleOrNull { it.kind == Kind.arrangement && !it.deleted }
+                    ?.takeUnless { arrangementCloudRead }?.value<Arrangement>()
                 val incoming = docsToImport.associateBy { it.key() }
-                val combined = (cache.values.map { repairHistoricalEquipmentDocument(it.document) } + docsToImport).associateBy { it.key() }
+                val combined = (existingDocs + docsToImport).associateBy { it.key() }
                     .values.filterNot { it.deleted }.groupBy { it.kind }
                 docsToImport.filterNot { it.kind == Kind.session }.forEach { doc ->
                     val old = cache[doc.key()]?.document?.let(::repairHistoricalEquipmentDocument)
@@ -1792,13 +1761,12 @@ class TrainingRepository(
                             else incoming["${kind.name}/$id"] ?: lookup(kind, id)
                         }
                     )
-                    require(replace || old == null || old.data == doc.data && old.deleted == doc.deleted) {
+                    require(doc.kind.isTrainingPlan || replace || old == null || old.data == doc.data && old.deleted == doc.deleted) {
                         "已有不同内容：${doc.displayName()}。请明确选择替换后导入。"
                     }
                 }
                 docsToImport.filter { it.kind == Kind.session }.forEach { doc ->
                     val old = cache[doc.key()]?.document?.let(::repairHistoricalEquipmentDocument)
-                    val localDate = if (doc.deleted) null else doc.value<Session>().localDate
                     validateDocument(
                         doc,
                         list = { kind -> combined[kind] ?: emptyList() },
@@ -1806,7 +1774,7 @@ class TrainingRepository(
                             if (kind == doc.kind && id == doc.id) old
                             else incoming["${kind.name}/$id"] ?: lookup(kind, id)
                         },
-                        restoreSession = doc.id in replacementSessionIds,
+                        restoreSession = doc.id in restoredSessions,
                         requireNewResultTimes = false
                     )
                 }
@@ -1822,7 +1790,7 @@ class TrainingRepository(
                             } ?: false
                             if (same) doc else {
                                 require(existing == null || replace) { "已有不同素材：${media.name}，请明确选择替换后导入" }
-                                val newName = "import-${UUID.randomUUID()}.${media.fileName.substringAfterLast('.')}"
+                                val newName = if (existing == null) media.fileName else "import-${UUID.randomUUID()}.${media.fileName.substringAfterLast('.')}"
                                 val destination = File(mediaDirectory, newName)
                                 Files.copy(staged, destination.toPath()); created += destination
                                 document(Kind.media, media.id, media.copy(fileName = newName))
@@ -1870,19 +1838,20 @@ class TrainingRepository(
                     docs.asSequence()
                         .filter { it.kind == Kind.session && it.deleted }
                         .forEach { dao.removeValue("session-restore-intent/${it.id}") }
-                    if (replace) {
-                        values.asSequence()
-                            .filter { it.document.kind == Kind.session && !it.document.deleted && it.document.id in replacementSessionIds }
-                            .forEach { cached ->
-                                dao.putValue(LocalValue(
-                                    "session-restore-intent/${cached.document.id}",
-                                    UUID.randomUUID().toString()
-                                ))
-                            }
+                    values.filter { it.document.kind == Kind.session && it.document.id in restoredSessions }.forEach { cached ->
+                        dao.putValue(LocalValue("session-restore-intent/${cached.document.id}", UUID.randomUUID().toString()))
+                    }
+                    if (restoredArrangement != null) {
+                        dao.putValue(LocalValue("arrangement-migration", wireJson.encodeToString(restoredArrangement)))
+                        dao.putValue(LocalValue("arrangement-migration-dirty", "true"))
                     }
                     dao.putValue(LocalValue("cursor", "0"))
                 }
                 install(values); committed = true
+                if (restoredArrangement != null) {
+                    arrangementMigrationDirty = true
+                    _data.update { it.copy(pendingArrangementMigration = restoredArrangement) }
+                }
                 _data.value.health.selectedDate?.let { loadHealthCache(it) }
                 clearInactiveTimer()
             }

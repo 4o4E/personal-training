@@ -1,6 +1,9 @@
 package top.e404.training
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -74,6 +77,7 @@ fun historyBackgroundSyncResult(state: AppData): HistorySyncResult {
 }
 
 class TrainingViewModel(application: Application) : AndroidViewModel(application) {
+    internal var historyDay by mutableStateOf<HistoryDay?>(null)
     private val _historySyncInProgress = MutableStateFlow(false)
     val historySyncInProgress: StateFlow<Boolean> = _historySyncInProgress
     private val _historySyncHandledSequence = MutableStateFlow(0L)
@@ -198,7 +202,6 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
             onSaved()
         }
     }
-    fun resumeToday(date: java.time.LocalDate) = action { repository.resumeToday(date) }
     fun prepareToday(date: java.time.LocalDate, done: () -> Unit) = action { repository.prepareToday(date); done() }
     fun appendSessionSet(sessionId: String, itemId: String) = action { repository.appendSessionSet(sessionId, itemId) }
     fun selectProgram(programId: String?) = action { repository.selectProgram(programId) }
@@ -268,7 +271,7 @@ class TrainingViewModel(application: Application) : AndroidViewModel(application
     }
     fun addSessionExercise(sessionId: String, item: PlanItem, exercise: Exercise, position: Int) = action {
         repository.updateSession(sessionId) { session, timer ->
-            require(session.status == "active") { "请先继续训练" }
+            require(session.status == "active") { "训练已结束，请从完成页编辑" }
             require(session.localDate == java.time.LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()) { "仅可添加到当天训练" }
             val items = session.items.toMutableList().apply { add(position.coerceIn(0, size), item) }
             val exercises = if (session.exercises.any { it.id == exercise.id }) session.exercises else session.exercises + exercise

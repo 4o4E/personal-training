@@ -2,7 +2,8 @@ package top.e404.training
 
 import android.app.Notification
 import android.app.NotificationManager
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import android.os.Build
+import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
 import org.junit.Assert.*
@@ -10,9 +11,9 @@ import org.junit.Rule
 import org.junit.Test
 import top.e404.training.shared.*
 
-/** Checks SystemUI's real notification (not the OEM floating window). */
+/** Observe the real timer notification; the opt-in surface case is stopped through SystemUI. */
 class TimerDeviceTest {
-    @get:Rule val activity = createAndroidComposeRule<MainActivity>()
+    @get:Rule val activity = ActivityScenarioRule(MainActivity::class.java)
     /** 由真机操作者展开系统顶部窗口并点停止；不通过应用或 PendingIntent 代点。 */
     @Test fun stopFromExpandedSystemSurface() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -40,18 +41,35 @@ class TimerDeviceTest {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as TrainingApplication
         check(app.packageName.endsWith(".e2e")); val repo=app.repository; repo.initialize(false)
         val nm=app.getSystemService(NotificationManager::class.java)
-        suspend fun notification(title: String) = withTimeout(6000) {
+        suspend fun notification(title: String, countdown: Boolean = false) = withTimeout(6000) {
             var result: Notification? = null
-            while (result == null) { val all = nm.activeNotifications.filter { it.id == 4101 || it.id == 4102 }; result=all.singleOrNull()?.takeIf { it.id == 4101 && it.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.startsWith(title)==true }?.notification; if(result==null) delay(35) }; result
+            while (result == null) {
+                val current = nm.activeNotifications.filter { it.id == 4101 || it.id == 4102 }.singleOrNull()
+                result = current?.takeIf { it.id == 4101 }?.notification?.takeIf {
+                    val text = it.extras.getCharSequence(Notification.EXTRA_TITLE).toString()
+                    if (countdown && Build.VERSION.SDK_INT >= 36) text.matches(Regex("""\d+秒""")) && text == it.shortCriticalText
+                    else text.startsWith(title)
+                }
+                if (result == null) delay(35)
+            }
+            result
         }
         val records = repo.data.value.records(Kind.session)
         try {
             for ((type,prefix,expired) in listOf(Triple("rest","休息","额外休息"),Triple("exercise","拉伸","拉伸计时结束"),Triple("timed","计时","计时结束"))) {
                 val timer=TimerState(System.currentTimeMillis()+2300,"独立计时验证","device-test","test",0,type); repo.setTimer(timer)
-                val before=notification(prefix).actions.single();assertEquals(if(type=="rest") "停止休息" else "结束计时",before.title.toString()); val after=notification(expired).actions.single();assertEquals(before.title.toString(),after.title.toString());assertEquals(before.actionIntent,after.actionIntent)
+                val before=notification(prefix, countdown = true).actions.single();assertEquals(if(type=="rest") "停止休息" else "结束计时",before.title.toString()); val after=notification(expired).actions.single();assertEquals(before.title.toString(),after.title.toString());assertEquals(before.actionIntent,after.actionIntent)
                 after.actionIntent.send()
                 withTimeout(5000) { while(repo.timer.value!=null || nm.activeNotifications.any { it.id==4101 || it.id==4102 }) delay(35) }
-                val fresh=timer.copy(deadline=System.currentTimeMillis()+15_000);repo.setTimer(fresh); before.actionIntent.send(); val current=notification(prefix).actions.single();assertNotEquals(before.actionIntent,current.actionIntent);assertEquals(fresh,repo.timer.value);current.actionIntent.send()
+                val fresh=timer.copy(deadline=System.currentTimeMillis()+15_000);repo.setTimer(fresh); before.actionIntent.send()
+                val first=notification(prefix, countdown = true)
+                if (Build.VERSION.SDK_INT >= 36) {
+                    val seconds=first.shortCriticalText!!.removeSuffix("秒").toInt()
+                    val next=notification("${seconds - 1}秒")
+                    assertEquals("${seconds - 1}秒", next.shortCriticalText)
+                    assertEquals(first.actions.single().actionIntent, next.actions.single().actionIntent)
+                }
+                val current=first.actions.single();assertNotEquals(before.actionIntent,current.actionIntent);assertEquals(fresh,repo.timer.value);current.actionIntent.send()
                 withTimeout(5000) { while(repo.timer.value!=null || nm.activeNotifications.any { it.id==4101 || it.id==4102 }) delay(35) }
             }
             val previous = app.preferences.data.value.restAlertSeconds

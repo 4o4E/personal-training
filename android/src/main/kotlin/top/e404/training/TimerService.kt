@@ -19,6 +19,22 @@ import kotlinx.coroutines.launch
 import top.e404.training.shared.TimerState
 import top.e404.training.shared.wireJson
 
+/** 首帧由 startForeground 发布；后续按截止时刻对齐秒边界，错过的秒不补发，到点交给提醒。 */
+internal suspend fun awaitChipCountdown(
+    deadline: Long,
+    now: () -> Long = System::currentTimeMillis,
+    waitMillis: suspend (Long) -> Unit = { delay(it) },
+    update: (Long) -> Unit,
+) {
+    var remaining = deadline - now()
+    while (remaining > 0) {
+        waitMillis(1 + (remaining - 1) % 1000)
+        val tick = now()
+        remaining = deadline - tick
+        if (remaining > 0) update(tick)
+    }
+}
+
 /** Timer and screen state are serialized on the main dispatcher; storage operations remain in the repository. */
 class TimerService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -71,7 +87,15 @@ class TimerService : Service() {
                             if (!state.notified) {
                                 alertPlayback.stop()
                                 updateWakeLock(state.deadline)
-                                delay((state.deadline - System.currentTimeMillis()).coerceAtLeast(0L))
+                                if (Build.VERSION.SDK_INT >= 36 && TimerEngine.canNotify(this@TimerService)) {
+                                    val builder = builderFor(state, System.currentTimeMillis())
+                                    awaitChipCountdown(state.deadline) { tick ->
+                                        TimerEngine.updateActive(builder, state, tick)
+                                        TimerEngine.postActive(this@TimerService, builder)
+                                    }
+                                } else {
+                                    delay((state.deadline - System.currentTimeMillis()).coerceAtLeast(0L))
+                                }
                                 repository.notifyTimer(state)
                             } else {
                                 if (state.alertDismissed && state.type != "rest") {
@@ -79,7 +103,7 @@ class TimerService : Service() {
                                     stopSelf()
                                     return@collectLatest
                                 }
-                                // 先更新同一张带停止操作的卡片，再开始音振。秒数由系统时钟绘制。
+                                // 先更新同一张带停止操作的卡片，再开始音振；额外休息由系统正计时。
                                 val now = System.currentTimeMillis()
                                 val builder = builderFor(state, now)
                                 TimerEngine.updateActive(builder, state, now)

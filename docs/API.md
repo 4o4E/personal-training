@@ -63,8 +63,8 @@
 | `GET /v1/files/{name}` | 下载通过后端保存的用户上传图像（如器械图片） | 实际图像字节，缺失时 404；不提供公开来源图解或 SmartWorkout 媒体 |
 | `PUT /v1/files/{name}` | 上传用户图像至后端 | 204；同名同内容可重复，同名不同内容为 409 |
 | `GET /v1/export` | 导出完整业务资料、用户上传图像和健康资料 | ZIP；不包含手机从公开来源网站下载的媒体缓存 |
-| `POST /v1/import?replace=false` | 导入 ZIP，不覆盖已有不同内容 | 已保存文档列表；不同内容为 409 |
-| `POST /v1/import?replace=true` | 明确允许替换已有不同内容 | 已保存文档列表 |
+| `POST /v1/import?replace=false` | 合并训练记录，计划取最后修改的版本 | 已保存文档列表；同一组读数或其他资料冲突为 409 |
+| `POST /v1/import?replace=true` | 合并规则不变，发生读数或其他资料冲突时采用备份值 | 已保存文档列表 |
 
 缺少有效 token 返回 401；不正确的业务输入返回 400，格式为 `{"message":"具体原因"}`。单份读写接口返回的 `SyncResponse.documents` 也可能包含其他修订变化；CLI 对单次修改只显示 `accepted` 和 `conflicts`，不会将这些额外变化当作本次修改结果。
 ## 业务数据
@@ -102,7 +102,7 @@
 
 除 `GET /health` 外，以上所有路径均使用 `Authorization: Bearer <唯一token>`。健康数据使用专用SQLite表，不进入 `documents`、`/v1/sync` 或普通历史文档流。时间戳全部为 epoch 毫秒，`localDate` 为 UTC+8 日期；健康源秒时间只在采集边界乘以 1000。缺失字段使用 `null` 或省略，绝不将缺失写成 0。自然来源键相同且内容完全相同的重试返回 `unchanged`，不增加日期修订。
 
-`GET /v1/capabilities` 返回当前 `appVersion`、`formatVersion:7`、`backupFormatVersion:7`、`healthApiVersion:1`。客户端必须在写入前核对格式版本，不匹配时停止写入。
+`GET /v1/capabilities` 返回当前 `appVersion`、`formatVersion:8`、`backupFormatVersion:8`、`healthApiVersion:1`。客户端必须在写入前核对格式版本，不匹配时停止写入。
 
 健康导入请求形如 `{"dataset":"steps","records":[{"sourceId":"...", "localDate":"2026-10-27","measuredAt":179...,"payload":{"steps":123,"distanceMeters":45.0,"caloriesKcal":2.1,"deviceId":null,"source":"cloud"}}]}`。每批只能包含一个 `HealthDataset`，来源标识在该批内唯一；服务端严格解码对应的共享 `@Serializable` payload，未知字段拒绝。`HealthImportResult` 为 `accepted`、`unchanged`、`revisionByDate`。
 
@@ -131,7 +131,7 @@
 {"cursor":0,"mutations":[]}
 ```
 
-每个修改为 `{"document": Document, "baseRevision": number, "restoreSession": boolean}`。`restoreSession` 可省略，默认 `false`。仅在用户明确选择恢复完整备份中的一份非删除每日 `Session` 时设为 `true`；它允许恢复该日完整的canonical内容（包括撤销备份后追加的来源、动作、目标、完成状态及反馈）。改变内容仍必须匹配 `baseRevision`；相同内容的重试按幂等提交确认，不增加修订。此标记不能用于计划、其他资料或删除标记。普通编辑、同步和历史来源归并都必须保持默认 `false`。
+每个修改为 `{"document": Document, "baseRevision": number, "restoreSession": boolean}`。`restoreSession` 默认 `false`；上传备份恢复后的非删除每日训练时设为 `true`，服务端合并当日实绩，仍需匹配 `baseRevision`。重复提交不增加修订。普通同步保留编辑端写入的 `modifiedAt`（分化、计划、当前安排）和 `planModifiedAt`（训练日内的计划）；直接 PUT 由服务端在编辑时记录时间。
 
 响应字段：
 
@@ -150,11 +150,11 @@
 
 ZIP 内含：
 
-`data.json` 导出 `formatVersion:7`，支持无饮食记录的 v1–v7 训练包。v6 起须含 `healthManifest`：`scope`、`coveredDates`、`datasets` 和 `recordCount`。健康记录逐行置于 `health.jsonl`。
+`data.json` 导出 `formatVersion:8`，支持无饮食记录的 v1–v8 训练包。v6 起须含 `healthManifest`：`scope`、`coveredDates`、`datasets` 和 `recordCount`。健康记录逐行置于 `health.jsonl`。
 
 服务器 `/v1/export` 始终导出 `scope=complete` 和全量健康资料；服务器 `/v1/import` 只接受完整范围，缓存包必须拒绝，不得用部分资料覆盖服务器。`replace=false` 对健康自然键已有的不同内容返回409并保留冲突；`replace=true` 才允许覆盖。内容相同重复导入幂等，不增加记录或日期修订。手机离线备份可设为 `scope=cache`，清单只声明本机已下载日期/数据集，不能称作完整健康备份；含完整健康资料的恢复需在线使用同一后端导入接口。
 - 完整后端备份包含业务文档、用户上传图像和全量健康资料，不包含 SmartWorkout 图片或视频；这些公开媒体由手机直接从来源网站下载并仅缓存在手机，可按需重新下载，不经过后端 `/v1/files` 文件接口。
 
-版本5和6使用每日canonical Session 格式，非canonical活跃Session拒绝读取。旧v1—v4读取时保留来源原payload，只清理废弃字段；导入阶段显式归并为稳定 `day-YYYY-MM-DD` 文档，按来源稳定标识去重实际组，动作ID确定性重映射；旧来源以删除标记退出同步。合并保留真实组、分段、原始单位、已知时间、分类、计划快照与反馈，不补造未知时间或目标。重复导入相同旧来源不增加组或覆盖根级反馈。`replace=true` 将完整canonical每日训练作为显式整日恢复；普通数据写入和旧版本历史归并仍受来源、动作、目标及已记录完成组的不可改写规则约束。canonical singleton从备份读取、导出及重启归一时保持原payload，不再投影改写。
+v5 起使用每日 canonical Session 格式；v1–v4 的来源在导入时归并为稳定 `day-YYYY-MM-DD`，按来源确定性重映射动作。恢复按条目和组下标合并实绩，不回滚整日。`replace=true` 可采用备份中有冲突的读数，不删除只存在于一侧的实绩。计划文档独立比较实际编辑时间，不使用导出时间或同步修订号；旧包缺少可比时间时保留现有版本。导出和重启不改写已有 canonical 单例。
 
 CLI 支持 `list/get/put/delete/sync/history/recommend/next/export/import/upload/download`。健康只读/请求命令为 `capabilities`、`health-status`、`health-days --from YYYY-MM-DD --to YYYY-MM-DD`、`health-records --date YYYY-MM-DD --dataset <steps|calories|heartRate|restingHeartRate|sleep|body|activity> [--cursor CURSOR]`、`health-collect`（请求或合并服务端采集任务，不采集手机本地数据）。可用文档种类包括 `activity`，例如 `python scripts/training.py list activity` 与 `python scripts/training.py get activity <活动ID>`；使用 `put activity <活动ID> --file <资料JSON> --base-revision 0` 新建活动，已有资料先 `get` 并提交读取到的修订号。`TRAINING_URL` 指定后端；`TRAINING_TOKEN` 或 `TRAINING_TOKEN_FILE` 提供凭据。凭据不要放进命令参数、JSON、运动记录或临时文件。退出码 3 表示冲突，其他非零表示操作失败。

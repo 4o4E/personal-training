@@ -1,5 +1,7 @@
 package top.e404.training
 
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.util.Log
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -15,6 +17,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -53,6 +56,20 @@ class RoundFlowDeviceTest {
     private fun click(text: String, description: String = text) {
         waitText(text)
         tap(compose.onNodeWithText(text), description)
+    }
+
+    private fun rotate(landscape: Boolean) {
+        compose.activityRule.scenario.onActivity {
+            it.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        val orientation = if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        compose.waitUntil(10_000) { compose.activity.resources.configuration.orientation == orientation }
+        compose.waitForIdle()
+    }
+
+    private fun assertFeedback(expected: String) {
+        val field = compose.onNodeWithText("训练反馈（可空）").performScrollTo().fetchSemanticsNode()
+        org.junit.Assert.assertEquals(expected, field.config[SemanticsProperties.EditableText].text)
     }
 
     private fun chooseFirstExercise() {
@@ -136,12 +153,33 @@ class RoundFlowDeviceTest {
         }
         click("完成本次训练", "结束本次训练")
         click("确认", "确认完成，查看训练记录")
-        waitText("继续训练")
+        waitText("编辑")
         compose.onNodeWithText("添加动作").assertDoesNotExist()
         compose.onNodeWithContentDescription("修改实际记录").assertDoesNotExist()
+        click("编辑")
+        click("编辑计划")
+        enter("组", "5")
+        rotate(true)
+        compose.onNodeWithContentDescription("输入组").assertTextEquals("5")
+        tap(compose.onAllNodesWithText("保存").onLast(), "保存动作组数草稿")
+        waitText("补记第 5 组")
+        tap(compose.onAllNodesWithText("撤销完成").onLast(), "撤销末组实绩")
+        compose.onNodeWithText("训练反馈（可空）").performScrollTo().performTextReplacement("旋转后保存")
+        assertFeedback("旋转后保存")
+        rotate(false)
+        waitText("补记第 4 组")
+        waitText("补记第 5 组")
+        assertFeedback("旋转后保存")
+        click("保存")
         compose.onNodeWithText("饮食热量").assertDoesNotExist()
         val todayDoc = app.repository.data.value.records(Kind.session).single()
         val finished = todayDoc.value<Session>()
+        assertTrue(finished.status == "completed" && finished.items.single().sets.size == 5 && finished.results.size == 3 && app.repository.timer.value == null)
+        assertTrue(finished.notes == "旋转后保存")
+        val prg = app.repository.data.value.records(Kind.program).single().value<Program>()
+        val slot = prg.slots.single { it.id == finished.snapshot!!.slotId }
+        val next = resolveTrainingPlan(prg, slot, emptyList(), listOf(finished), emptyMap(), java.time.LocalDate.parse(finished.localDate).plusDays(1))!!
+        assertTrue(next.items.single().sets == finished.items.single().sets)
         val yesterday = java.time.LocalDate.parse(finished.localDate).minusDays(1)
         val past = finished.copy(id = dailySessionId(yesterday), localDate = yesterday.toString(),
             startedAt = finished.startedAt?.minus(86_400_000L), endedAt = finished.endedAt?.minus(86_400_000L),
@@ -152,36 +190,45 @@ class RoundFlowDeviceTest {
         click("运动记录")
         waitText("估算总消耗（kcal）")
         tap(compose.onNodeWithContentDescription(yesterday.toString()), "查看往日训练")
-        click("继续训练")
-        waitText("$yesterday 继续训练")
+        click("编辑")
+        waitText("$yesterday 编辑训练")
+        compose.onNodeWithText("训练反馈（可空）").performScrollTo().performTextReplacement("取消时丢弃")
+        assertFeedback("取消时丢弃")
+        rotate(true)
+        assertFeedback("取消时丢弃")
+        click("取消")
+        assertTrue(app.repository.data.value.record(Kind.session, past.id)!!.value<Session>() == past)
+        click("编辑")
+        assertFeedback("旋转后保存")
+        rotate(false)
         compose.onNodeWithText("训练反馈（可空）").performScrollTo().performTextReplacement("昨日补记")
         click("保存")
         compose.waitUntil(5000) { app.repository.data.value.record(Kind.session, past.id)?.value<Session>()?.notes == "昨日补记" }
         assertTrue(app.repository.data.value.record(Kind.session, finished.id)?.value<Session>() == finished)
-        waitText("继续训练")
+        waitText("编辑")
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
         click("返回")
-        waitText("继续训练")
+        waitText("编辑")
         Thread.sleep(1000)
 
         tap(compose.onNodeWithContentDescription("打开菜单"), "打开菜单")
         click("分化设置", "编辑整轮")
         waitText("编辑本项")
         tap(compose.onAllNodesWithText("编辑本项").onFirst(), "编辑推日训练内容")
-        tap(compose.onNodeWithContentDescription("增加组"), "将推日动作从 4 组增加至 5 组")
+        tap(compose.onNodeWithContentDescription("增加组"), "在编辑整轮中单独调整下一次计划")
         click("返回整轮", "返回整轮检查修改")
-        waitText("1 个动作 · 5 组")
+        waitText("1 个动作 · 6 组")
         click("保存修改", "保存未来训练计划")
         tap(compose.onNodeWithContentDescription("打开菜单"), "打开菜单")
         click("分化设置", "重新打开，核对保存结果")
-        compose.onNodeWithText("1 个动作 · 5 组").assertIsDisplayed()
+        compose.onNodeWithText("1 个动作 · 6 组").assertIsDisplayed()
         tap(compose.onAllNodesWithText("编辑本项").onFirst(), "修改但不保存")
-        tap(compose.onNodeWithContentDescription("增加组"), "临时增加第六组")
+        tap(compose.onNodeWithContentDescription("增加组"), "临时增加一组")
         click("返回整轮")
-        waitText("1 个动作 · 6 组")
-        click("返回", "离开分化编辑，丢弃第六组")
+        waitText("1 个动作 · 7 组")
+        click("返回", "放弃本次分化编辑")
         tap(compose.onNodeWithContentDescription("打开菜单"), "打开菜单")
         click("分化设置")
-        compose.onNodeWithText("1 个动作 · 5 组").assertIsDisplayed()
+        compose.onNodeWithText("1 个动作 · 6 组").assertIsDisplayed()
     }
 }

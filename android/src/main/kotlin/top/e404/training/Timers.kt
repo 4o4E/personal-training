@@ -16,6 +16,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import top.e404.training.shared.*
 
+internal fun countdownChipText(remainingMillis: Long): String =
+    "${if (remainingMillis > 0) 1 + (remainingMillis - 1) / 1000 else 0}秒"
+
 /** 每次训练只有一个当前计时；截止时间持久化，前台服务和系统闹钟竞争同一提醒闸门。 */
 object TimerEngine {
     const val CHANNEL = "training-timer-status"
@@ -52,13 +55,6 @@ object TimerEngine {
             context.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE &&
             context.getSystemService(NotificationManager::class.java).canPostPromotedNotifications()
 
-    /** 检查系统实际授予该活动通知的提升标记，不把请求成功误报为展示成功。 */
-    fun isActiveNotificationPromoted(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < 36) return false
-        return context.getSystemService(NotificationManager::class.java).activeNotifications
-            .firstOrNull { it.id == ACTIVE }?.notification?.flags
-            ?.let { it and Notification.FLAG_PROMOTED_ONGOING != 0 } ?: false
-    }
 
     fun showIntent(context: Context) = PendingIntent.getActivity(context, ACTIVE,
         Intent(context, MainActivity::class.java)
@@ -124,12 +120,14 @@ object TimerEngine {
 
     fun updateActive(builder: NotificationCompat.Builder, timer: TimerState, now: Long) {
         val overtime = timer.notified
-        val title = if (overtime && timer.type == "rest") "额外休息"
-            else if (overtime) timer.displayText(now)
-            else when (timer.type) { "rest" -> "休息"; "exercise" -> "拉伸"; else -> "计时" }
-        val ticking = !overtime || timer.type == "rest"
-        builder.setContentTitle(title).setContentText(timer.label)
-            .setWhen(timer.deadline).setUsesChronometer(ticking).setChronometerCountDown(!overtime).setShowWhen(ticking)
+        // 部分流体云用通知标题而不是短文本绘制胶囊，两处给同一个秒数。
+        val chip = if (Build.VERSION.SDK_INT >= 36 && !overtime) countdownChipText(timer.deadline - now) else null
+        val title = chip ?: if (overtime) {
+            if (timer.type == "rest") "额外休息" else timer.displayText(now)
+        } else when (timer.type) { "rest" -> "休息"; "exercise" -> "拉伸"; else -> "计时" }
+        val chronometer = chip == null && (!overtime || timer.type == "rest")
+        builder.setContentTitle(title).setContentText(timer.label).setShortCriticalText(chip)
+            .setWhen(timer.deadline).setUsesChronometer(chronometer).setChronometerCountDown(!overtime).setShowWhen(chronometer)
     }
 
     fun postActive(context: Context, builder: NotificationCompat.Builder) {
