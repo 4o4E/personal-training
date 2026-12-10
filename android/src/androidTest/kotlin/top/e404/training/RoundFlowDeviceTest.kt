@@ -151,8 +151,10 @@ class RoundFlowDeviceTest {
                     .fetchSemanticsNodes().isNotEmpty()
             }
         }
-        click("完成本次训练", "结束本次训练")
-        click("确认", "确认完成，查看训练记录")
+        click("取消本次训练")
+        waitText("取消本次训练？")
+        click("继续训练")
+        click("完成本次训练", "直接完成并查看训练记录")
         waitText("编辑")
         compose.onNodeWithText("添加动作").assertDoesNotExist()
         compose.onNodeWithContentDescription("修改实际记录").assertDoesNotExist()

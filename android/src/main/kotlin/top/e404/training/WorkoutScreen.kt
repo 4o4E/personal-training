@@ -144,7 +144,7 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
     var editingResult by rememberSaveable { mutableStateOf<String?>(null) }
     var editingIndex by rememberSaveable { mutableIntStateOf(0) }
     var actualDraft by rememberSaveable(stateSaver = jsonSaver(SetTarget.serializer().nullable)) { mutableStateOf<SetTarget?>(null) }
-    var finishMode by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmingCancellation by rememberSaveable { mutableStateOf(false) }
     var editingNotes by rememberSaveable { mutableStateOf(false) }
     var notes by rememberSaveable { mutableStateOf(session.notes) }
     var selectedItemId by rememberSaveable(session.id) { mutableStateOf<String?>(null) }
@@ -373,8 +373,8 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
                 }
                 TextButton(onClick = { notes = session.notes; editingNotes = true }) { Text("记录训练反馈") }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(onClick = { finishMode = "complete" }, enabled = session.results.isNotEmpty()) { Text("完成本次训练") }
-                    OutlinedButton(onClick = { finishMode = "cancel" }) { Text("取消本次训练") }
+                    Button(onClick = { viewModel.finish(session.id, cancelled = false) }, enabled = session.results.isNotEmpty()) { Text("完成本次训练") }
+                    OutlinedButton(onClick = { confirmingCancellation = true }) { Text("取消本次训练") }
                 }
             }
         }
@@ -423,11 +423,11 @@ private fun willStartRestTimer(session: Session, itemId: String, setIndex: Int, 
             }
         }
     }
-    finishMode?.let { mode ->
-        AlertDialog(onDismissRequest = { finishMode = null }, title = { Text(if (mode == "complete") "完成本次训练？" else "取消本次训练？") },
-            text = { Text(if (mode == "complete") "未完成的计划组不会计为完成。" else "已完成的组仍会保留；有实际组时按练过推进，零组取消不推进。") },
-            confirmButton = { TextButton(onClick = { viewModel.finish(session.id, mode == "cancel"); finishMode = null }) { Text("确认") } },
-            dismissButton = { TextButton(onClick = { finishMode = null }) { Text("继续训练") } })
+    if (confirmingCancellation) {
+        AlertDialog(onDismissRequest = { confirmingCancellation = false }, title = { Text("取消本次训练？") },
+            text = { Text("已完成的组仍会保留；有实际组时按练过推进，零组取消不推进。") },
+            confirmButton = { TextButton(onClick = { confirmingCancellation = false; viewModel.finish(session.id, cancelled = true) }) { Text("确认") } },
+            dismissButton = { TextButton(onClick = { confirmingCancellation = false }) { Text("继续训练") } })
     }
     if (showTimerPermissionDialog) {
         AlertDialog(
