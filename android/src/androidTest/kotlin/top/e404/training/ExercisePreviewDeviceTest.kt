@@ -2,13 +2,21 @@ package top.e404.training
 
 import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
+import kotlinx.coroutines.runBlocking
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -79,6 +87,61 @@ class ExercisePreviewDeviceTest {
         } finally { dir.deleteRecursively() }
     }
 
+    private fun findPlayingVideo(v: View): VideoView? = if (v is VideoView && v.isPlaying) v else if (v is ViewGroup)
+        (0 until v.childCount).firstNotNullOfOrNull { findPlayingVideo(v.getChildAt(it)) } else null
+
+    @Test fun demoVideoDoesNotStealAudioFocus() {
+        val dir = File(app.cacheDir, "audio-focus-${UUID.randomUUID()}")
+        val repo = isolate(dir)
+        val catalog = SmartWorkoutCatalog.load { name -> app.assets.open(name).bufferedReader().use { it.readText() } }
+        val exercise = runBlocking {
+            catalog.list().asSequence()
+                .filter { "STRENGTH" in it.categories }
+                .mapNotNull { catalog.exercise(it.sourceId, "strength") }
+                .first { repo.exercisePreview(it.id, null).demo != null }
+        }
+        val audioManager = app.getSystemService(AudioManager::class.java)
+        val focusLost = AtomicBoolean(false)
+        val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener({ change ->
+                if (change < 0) focusLost.set(true)
+            }, Handler(Looper.getMainLooper()))
+            .build()
+        fun waitPlaying() {
+            compose.waitUntil(30_000) {
+                compose.runOnUiThread {
+                    val playing = findPlayingVideo(compose.activity.window.decorView)
+                    playing != null && playing.currentPosition > 0
+                }
+            }
+            SystemClock.sleep(300)
+            compose.runOnIdle {}
+        }
+        try {
+            assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, audioManager.requestAudioFocus(focusRequest))
+            compose.setContent {
+                ExerciseCardImage(exercise, AppData(), repo, Modifier.size(112.dp, 106.dp))
+            }
+            waitPlaying()
+            assertFalse("首次播放动作示范视频不应抢占后台音乐的音频焦点", focusLost.get())
+
+            // 模拟切到后台再切回应用，验证 Surface 重建与 ON_RESUME 恢复播放时同样不抢占音频焦点。
+            compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+            compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            waitPlaying()
+            assertFalse("切回应用恢复播放动作示范视频不应抢占后台音乐的音频焦点", focusLost.get())
+        } finally {
+            audioManager.abandonAudioFocusRequest(focusRequest)
+            dir.deleteRecursively()
+        }
+    }
+
     /** Opt-in: real public original; the second open uses a new repository with an unreachable proxy. */
     @Test fun smallDemoNeedsNoDownloadAndOriginalReopensOffline() {
         val source = InstrumentationRegistry.getArguments().getString("guideSourceId")
@@ -100,12 +163,10 @@ class ExercisePreviewDeviceTest {
             }
             override fun connectFailed(uri: URI, addr: SocketAddress, error: IOException) = Unit
         }
-        fun find(v: View): VideoView? = if (v is VideoView && v.isPlaying) v else if (v is ViewGroup)
-            (0 until v.childCount).firstNotNullOfOrNull { find(v.getChildAt(it)) } else null
         fun movie(minWidth: Int, maxWidth: Int) {
             compose.waitUntil(45_000) {
                 compose.runOnUiThread {
-                    WindowInspector.getGlobalWindowViews().mapNotNull(::find).any { player ->
+                    WindowInspector.getGlobalWindowViews().mapNotNull(::findPlayingVideo).any { player ->
                         player.width in minWidth..maxWidth && abs(player.width * 9 - player.height * 16) <= 16 && player.currentPosition > 0
                     }
                 }

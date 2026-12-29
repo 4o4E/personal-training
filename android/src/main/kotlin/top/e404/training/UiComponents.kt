@@ -15,6 +15,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import android.media.AudioManager
 import android.net.Uri
 import android.widget.VideoView
 import androidx.compose.ui.viewinterop.AndroidView
@@ -218,8 +219,11 @@ internal fun ExerciseCardImage(
     var ratio by remember { mutableFloatStateOf(16f / 9f) }
     val videoView = remember(context, lifecycleOwner) {
         VideoView(context).apply {
+            // 动作示范与教学视频保持静音且不申请音频焦点，避免切回应用或预览动作时暂停后台音乐。
+            setAudioFocusRequest(AudioManager.AUDIOFOCUS_NONE)
             setVideoURI(uri)
             setOnPreparedListener { player ->
+                player.setVolume(0f, 0f)
                 if (player.videoWidth > 0 && player.videoHeight > 0) ratio = player.videoWidth.toFloat() / player.videoHeight
                 player.isLooping = true
                 prepared = true
